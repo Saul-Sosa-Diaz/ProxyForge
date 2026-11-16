@@ -6,7 +6,7 @@ import re
 import pytest
 from PIL import Image
 
-from mocks import CARD_PNG, IMAGES_DIR, FakeStrategy, deck
+from mocks import CARD_BACK_PNG, CARD_PNG, IMAGES_DIR, FakeStrategy, deck
 from src.exporter import Exporter, _source_bleed_mm, estimate_print_dpi
 from src.models import DeckCard
 from src.parser import parse_deck_file
@@ -82,6 +82,38 @@ def test_front_only_card_skips_its_automatic_back(tmp_path):
     assert resolved[0].card.front_only
     assert (tmp_path / "deck" / "deck.pdf").exists()
     assert not (tmp_path / "deck" / "front_deck.pdf").exists()
+
+
+def test_common_back_goes_behind_every_card(tmp_path):
+    exporter = Exporter(
+        FakeStrategy(backs={"Delver"}), str(tmp_path), target_dpi=LOW_DPI, default_back=CARD_BACK_PNG
+    )
+    cards = [
+        DeckCard(quantity=2, name="Bolt"),
+        DeckCard(quantity=1, name="Delver"),  # keeps its automatic back
+        DeckCard(quantity=1, name="Shock", foil=True),
+        DeckCard(quantity=1, name="Token", front_only=True),
+    ]
+    resolved = exporter.resolve_images("deck", cards)
+    pdfs = exporter.render_pdfs("deck", resolved)
+
+    deck_dir = tmp_path / "deck"
+    assert [p.name for p in pdfs] == [
+        "deck.pdf", "front_deck.pdf", "back_deck.pdf", "foil_front_deck.pdf", "foil_back_deck.pdf",
+    ]
+    assert exporter._back_of(resolved[0]) == CARD_BACK_PNG
+    assert exporter._back_of(resolved[1]) == resolved[1].back_path != CARD_BACK_PNG
+    assert exporter._back_of(resolved[3]) is None  # front-only stays in deck.pdf
+    assert _page_count(deck_dir / "front_deck.pdf") == _page_count(deck_dir / "back_deck.pdf")
+
+
+def test_common_back_does_not_replace_a_failed_own_back(tmp_path):
+    exporter = Exporter(
+        FakeStrategy(known={"Delver"}), str(tmp_path), target_dpi=LOW_DPI, default_back=CARD_BACK_PNG
+    )
+    resolved = exporter.resolve_images("deck", [DeckCard(quantity=1, name="Delver", back_name="Missing")])
+
+    assert exporter._back_of(resolved[0]) is None
 
 
 def test_failed_cards_are_skipped(tmp_path):
@@ -317,3 +349,21 @@ def test_long_image_keys_are_shortened_with_a_hash():
     assert len(key) == MAX_IMAGE_KEY_LENGTH and key.startswith("httpssteam")
     assert key != _image_key(name.replace(" 1", " 2"), "file:" + "x" * 70 + "-0123456789.png")
     assert _image_key("Lightning Bolt", "m21") == "Lightning_Bolt_m21"
+
+
+def _tick_count(ops: str) -> int:
+    return ops.count(" l")
+
+
+def test_crop_marks_skip_empty_bottom_rows(tmp_path):
+    exporter = Exporter(FakeStrategy(), str(tmp_path))
+    geo = exporter._page_geometry()  # 3x3 on A4
+    full = [(c, r) for r in range(geo.rows) for c in range(geo.cols)]
+
+    # Full page: 2 vertical ticks per column edge (top + bottom) and
+    # 2 horizontal ticks per row edge (left + right).
+    assert _tick_count(exporter._crop_mark_ops(geo, full)) == 2 * 2 * geo.cols + 2 * 2 * geo.rows
+    # Only the first row used: the empty rows below get no horizontal ticks.
+    first_row = [(c, 0) for c in range(geo.cols)]
+    assert _tick_count(exporter._crop_mark_ops(geo, first_row)) == 2 * 2 * geo.cols + 2 * 2
+    assert exporter._crop_mark_ops(geo, []) == ""

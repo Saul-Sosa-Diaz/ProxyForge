@@ -502,6 +502,40 @@ def test_art_picker_accepts_an_own_image(tmp_path, monkeypatch):
     assert any("imagen propia" in m.value for m in at.markdown)
 
 
+def test_art_picker_adds_an_own_back_to_a_one_sided_card(tmp_path, monkeypatch):
+    images = _own_images_dir(tmp_path)
+    _serve_image(monkeypatch, CARD_BACK_PNG)
+    at = _resolve_local_deck(tmp_path, "1 Pikachu", images_dir=images)
+
+    _button(at, "Arte").click().run()
+    at.radio(key="custom-face-0").set_value("Reverso").run()
+    at.text_input(key="custom-url-0").input("https://example.com/back.png").run()
+    _button(at, "Usar esta imagen").click().run()
+
+    assert not at.exception
+    item = at.session_state.resolved[0]
+    assert item.card.art is None and item.card.back_name == "Pikachu"
+    assert item.card.back_art.startswith("file:Pikachu-")
+    assert item.back_path.read_bytes() == CARD_BACK_PNG.read_bytes()
+    assert _tab_labels(at) == ["🔁 Front / Back"]
+
+
+def test_rotate_turns_the_front_into_an_own_image(tmp_path):
+    from PIL import Image
+
+    images = _own_images_dir(tmp_path)
+    at = _resolve_local_deck(tmp_path, "1 Pikachu", images_dir=images)
+
+    at.button(key="rotate-right-0-0").click().run()
+
+    assert not at.exception
+    item = at.session_state.resolved[0]
+    assert item.card.art.startswith("file:Pikachu-")
+    with Image.open(CARD_PNG) as original, Image.open(item.front_path) as rotated:
+        assert rotated.size == (original.height, original.width)
+    assert any("horizontal" in m.value for m in at.markdown)
+
+
 def test_edit_moves_a_card_to_another_game(tmp_path):
     lorcana = FakeStrategy()
     at = _resolve_local_deck(tmp_path, "1 Pikachu\n1 Hades", lorcana=lorcana)

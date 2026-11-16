@@ -90,6 +90,7 @@ class Exporter:
         target_dpi: int | None = None,
         strategy_factory: Callable[[str], TCGStrategy] | None = None,
         foil_tone: ToneAdjustment | None = None,
+        default_back: Path | None = None,
     ) -> None:
         """Configure the exporter.
 
@@ -103,6 +104,11 @@ class Exporter:
             foil_tone: Tone curve applied to every image of the foil PDFs
                 (lighter so the foil shows through); ``None`` keeps them as
                 downloaded. Regular PDFs are never adjusted.
+            default_back: Common back image (e.g. the game's card back) printed
+                behind every card without a back of its own, so the whole deck
+                goes into the front/back PDFs. Cards with their own back keep
+                it and front-only cards (``/ -``) stay single-sided. ``None``
+                prints those cards single-sided.
         """
         self.strategy = strategy
         self.strategy_factory = strategy_factory
@@ -114,6 +120,7 @@ class Exporter:
         self.card_gap_mm = card_gap_mm
         self.target_dpi = target_dpi
         self.foil_tone = foil_tone
+        self.default_back = default_back
 
     # ------------------------------------------------------------------
     # Public API
@@ -211,6 +218,8 @@ class Exporter:
         ("flip on long edge", print at 100 %) aligns each back with its
         front. Grouping always follows the front-face foil flag. Every
         foil PDF (backs included, they share the stock) gets ``foil_tone``.
+        With ``default_back`` every card without a back of its own (except
+        front-only ones) is double-sided with that common back.
 
         Args:
             deck_name: Deck name; selects the output subfolder and PDF names.
@@ -230,7 +239,7 @@ class Exporter:
         pdf_paths: list[Path] = []
         for foil, prefix, tag in ((False, "", "PDF"), (True, "foil_", "Foil PDF")):
             group = [
-                (r.front_path, r.back_path, r.card.quantity)
+                (r.front_path, self._back_of(r), r.card.quantity)
                 for r in resolved
                 if r.front_path is not None and r.card.foil == foil
             ]
@@ -249,6 +258,19 @@ class Exporter:
         if not pdf_paths:
             raise RuntimeError("No images available to build the PDF.")
         return pdf_paths
+
+    def _back_of(self, item: ResolvedCard) -> Path | None:
+        """Back image printed behind ``item``: its own, else ``default_back``.
+
+        The common back never replaces a back the card asks for (even a
+        failed one) nor goes behind a front-only card.
+        """
+        if item.back_path is not None:
+            return item.back_path
+        card = item.card
+        if self.default_back is None or card.front_only or card.back_name:
+            return None
+        return self.default_back
 
     def _emit_dual_pdfs(
         self,
@@ -592,12 +614,14 @@ class Exporter:
         for page_start in range(0, len(front_slots), per_page):
             page_slots = front_slots[page_start : page_start + per_page]
             ops: list[str] = []
+            cells: list[tuple[int, int]] = []
             for idx, slot_path in enumerate(page_slots):
                 col = idx % geo.cols
                 row = idx // geo.cols
                 ops.append(self._card_ops(writer, geo, slot_path, col, row, tone))
+                cells.append((col, row))
             # Trim (crop) marks in the outer margins, one tick per card edge.
-            ops.append(self._crop_mark_ops(geo))
+            ops.append(self._crop_mark_ops(geo, cells))
             writer.add_page(geo.page_w, geo.page_h, "\n".join(ops))
         writer.save(pdf_path)
 
@@ -641,6 +665,7 @@ class Exporter:
         writer = PdfWriter()
         for page_slots in pages:
             ops: list[str] = []
+            cells: list[tuple[int, int]] = []
             for idx, slot_path in enumerate(page_slots):
                 if slot_path is None or not slot_path.exists():
                     continue  # single-sided front -> blank back keeps alignment
@@ -648,7 +673,8 @@ class Exporter:
                 row = idx // geo.cols
                 mirror_col = (geo.cols - 1) - col
                 ops.append(self._card_ops(writer, geo, slot_path, mirror_col, row, tone))
-            ops.append(self._crop_mark_ops(geo))
+                cells.append((mirror_col, row))
+            ops.append(self._crop_mark_ops(geo, cells))
             writer.add_page(geo.page_w, geo.page_h, "\n".join(ops))
         writer.save(pdf_path)
 
@@ -730,7 +756,7 @@ class Exporter:
         ops.append(draw_image_ops(name, (iw, 0, 0, ih, x - s, y - s), card_clip))
         return "\n".join(ops)
 
-    def _crop_mark_ops(self, geo: _Geometry) -> str:
+    def _crop_mark_ops(self, geo: _Geometry, cells: Iterable[tuple[int, int]]) -> str:
         """Operators drawing trim (crop) marks in the outer margins.
 
         Every card edge is projected into the top/bottom (vertical cuts) and
@@ -738,28 +764,44 @@ class Exporter:
         exactly at the card edge, so a guillotine cut aligned with a tick
         trims the card to precisely 63x88 mm. At the block corners the
         perpendicular ticks form a cut cross for the corner card.
+
+        Only rows and columns holding a card get marks, and the ticks sit
+        around those cards: a page whose bottom rows are empty has no marks
+        for them and its bottom ticks sit right under the last card row.
+
+        Args:
+            geo: Shared page geometry.
+            cells: ``(col, row)`` grid slots drawn on this page.
+
+        Returns:
+            The PDF operators (empty string if ``cells`` is empty).
         """
+        cells = list(cells)
+        if not cells:
+            return ""
+        used_cols = sorted({c for c, _ in cells})
+        used_rows = sorted({r for _, r in cells})
         mark_len = _mm_to_pt(CROP_MARK_LENGTH_MM)
         off = geo.bleed  # keep the clean margin free of artwork and marks overlap
         pitch_x = geo.card_w + geo.gap
         pitch_y = geo.card_h + geo.gap
 
         # Nominal trim positions (PDF coordinates): left/right edge of every
-        # column, top/bottom edge of every row (with a gutter each card owns
-        # its own trim line).
+        # used column, top/bottom edge of every used row (with a gutter each
+        # card owns its own trim line).
         xs: list[float] = []
-        for c in range(geo.cols):
+        for c in used_cols:
             left = geo.start_x + c * pitch_x
             xs.extend((left, left + geo.card_w))
         ys: list[float] = []
-        for r in range(geo.rows):
+        for r in used_rows:
             top = geo.page_h - (geo.start_y + r * pitch_y)
             ys.extend((top, top - geo.card_h))
 
-        block_left = geo.start_x
-        block_right = geo.start_x + geo.cols * pitch_x - geo.gap
-        block_top = geo.page_h - geo.start_y
-        block_bottom = block_top - (geo.rows * pitch_y - geo.gap)
+        block_left = min(xs)
+        block_right = max(xs)
+        block_top = max(ys)
+        block_bottom = min(ys)
 
         r, g, b = (c / 255 for c in CROP_MARK_COLOR)
         ops = [f"{r:g} {g:g} {b:g} RG {_mm_to_pt(CROP_MARK_THICKNESS_MM):.4f} w 0 J"]

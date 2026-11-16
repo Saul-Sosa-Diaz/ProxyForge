@@ -308,13 +308,17 @@ def _get_strategy(ctx: _Context, tcg: str | None = None) -> TCGStrategy:
 
 
 def _get_exporter(
-    ctx: _Context, dpi: int | None = None, foil_tone: ToneAdjustment | None = None
+    ctx: _Context,
+    dpi: int | None = None,
+    foil_tone: ToneAdjustment | None = None,
+    card_back: Path | None = None,
 ) -> Exporter:
     return Exporter(
         strategy=_get_strategy(ctx),
         output_base_dir=str(Path(ctx.output_dir) / ctx.tcg),
         target_dpi=dpi,
         foil_tone=foil_tone,
+        default_back=card_back,
         strategy_factory=lambda tcg: _get_strategy(ctx, tcg),
     )
 
@@ -568,6 +572,51 @@ def _download_sheet(url: str) -> bytes:
     return _download_custom_image(url)
 
 
+def _is_landscape(path: Path) -> bool:
+    """Whether an image is wider than tall (prints stretched until rotated)."""
+    try:
+        with Image.open(path) as img:
+            return img.width > img.height
+    except OSError:
+        return False
+
+
+def _rotated_image(path: Path, clockwise: bool) -> bytes:
+    """PNG (lossless) of the image at ``path`` turned 90°.
+
+    Raises:
+        ValueError: If the file is not an image.
+    """
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        raise ValueError("No se pudo leer la imagen.") from exc
+    turn = Image.Transpose.ROTATE_270 if clockwise else Image.Transpose.ROTATE_90
+    buffer = io.BytesIO()
+    _open_sheet(data).transpose(turn).save(buffer, "PNG")
+    return buffer.getvalue()
+
+
+def _rotate_face(index: int, back: bool, clockwise: bool) -> None:
+    """Turn one face of a card 90° and keep it as an own ``[file:...]`` image."""
+    ctx: _Context = st.session_state.context
+    item: ResolvedCard = st.session_state.resolved[index]
+    path = item.back_path if back else item.front_path
+    if path is None:
+        return
+    card = item.card
+    try:
+        file_name = _save_custom_image(
+            _rotated_image(path, clockwise),
+            (card.back_name or card.name) if back else card.name,
+            ctx.local_dir,
+        )
+    except ValueError as exc:
+        st.error(str(exc))
+        return
+    _choose_art(index, item, ctx, st.session_state.deck_name, f"{FILE_ART_PREFIX}{file_name}", back=back)
+
+
 def _replace_card(index: int, item: ResolvedCard) -> None:
     st.session_state.resolved[index] = item
     st.session_state.pdfs = []
@@ -584,7 +633,7 @@ def _zip_files(paths: list[Path]) -> bytes:
 # --- Page sections ---------------------------------------------------------
 
 
-def _render_sidebar() -> tuple[_Context, int | None, ToneAdjustment | None]:
+def _render_sidebar() -> tuple[_Context, int | None, ToneAdjustment | None, Path | None]:
     with st.sidebar:
         st.header("Ajustes")
         tcg = st.selectbox(
@@ -612,7 +661,40 @@ def _render_sidebar() -> tuple[_Context, int | None, ToneAdjustment | None]:
             ),
         )
         foil_tone = _render_foil_tone()
-    return _Context(tcg=tcg, local_dir=local_dir, output_dir=output_dir), dpi, foil_tone
+        card_back = _render_card_back(local_dir)
+    context = _Context(tcg=tcg, local_dir=local_dir, output_dir=output_dir)
+    return context, dpi, foil_tone, card_back
+
+
+def _render_card_back(local_dir: str | None) -> Path | None:
+    """Sidebar uploader of the common back printed behind every card.
+
+    The image is stored in the local images folder (original bytes) and
+    returned as a path; ``None`` when off or no image was uploaded.
+    """
+    enabled = st.checkbox(
+        "🂠 Reverso común",
+        key="card-back-enabled",
+        help=(
+            "Imprime esta imagen detrás de todas las cartas: todo el mazo va a los PDFs "
+            "front_/back_ para imprimir a doble cara. Las cartas con reverso propio "
+            "(p. ej. de dos caras) lo conservan y las de «📄 Solo anverso» siguen a una cara."
+        ),
+    )
+    if not enabled:
+        return None
+    uploaded = st.file_uploader("Imagen del reverso", type=CUSTOM_IMAGE_TYPES, key="card-back-file")
+    if uploaded is None:
+        st.caption("Sube la imagen del reverso para usarla en los PDFs.")
+        return None
+    try:
+        file_name = _save_custom_image(uploaded.getvalue(), "reverso", local_dir)
+    except ValueError as exc:
+        st.error(str(exc))
+        return None
+    path = Path(local_dir or LocalStrategy.DEFAULT_IMAGES_DIR) / file_name
+    st.image(_thumbnail_of(path), width=120)
+    return path
 
 
 def _render_foil_tone() -> ToneAdjustment | None:
@@ -770,6 +852,8 @@ def _render_card(
         if dpi is not None:
             icon = "🖼️" if dpi >= GOOD_PRINT_DPI else "⚠️"
             badges.append(f"{icon} {dpi} DPI")
+        if _is_landscape(item.front_path):
+            badges.append("↔️ horizontal: rótala")
 
     if item.front_path is None:
         st.error(f"No encontrada: **{card.name}**")
@@ -825,6 +909,27 @@ def _render_card(
             st.session_state.pdfs = []
             _close_art_dialog()
             st.rerun()
+    if item.front_path is not None:
+        _render_rotate(index, item)
+
+
+def _render_rotate(index: int, item: ResolvedCard) -> None:
+    """Buttons that turn the front (or the back) 90° to either side."""
+    with st.popover("🔄 Rotar", width="stretch"):
+        st.caption(
+            "Gira la imagen 90° (p. ej. cartas horizontales). Se guarda como imagen "
+            "propia `[file:…]` en la carpeta de imágenes locales."
+        )
+        faces = [("Anverso", False)]
+        if item.back_path is not None:
+            faces.append(("Reverso", True))
+        for label, back in faces:
+            st.markdown(f"**{label}**")
+            left, right = st.columns(2)
+            if left.button("↺ 90°", key=f"rotate-left-{index}-{int(back)}", width="stretch"):
+                _rotate_face(index, back, clockwise=False)
+            if right.button("↻ 90°", key=f"rotate-right-{index}-{int(back)}", width="stretch"):
+                _rotate_face(index, back, clockwise=True)
 
 
 def _set_foil(indices: list[int], foil: bool) -> None:
@@ -1037,12 +1142,15 @@ def _render_custom_art(
             "Sube una imagen o pega su URL. Se guarda en la carpeta de imágenes locales "
             "y la decklist la recuerda como `[file:…]`, en cualquier juego."
         )
-        back = False
-        if card.back_name:
-            face = st.radio(
-                "Cara", ("Anverso", "Reverso"), horizontal=True, key=f"custom-face-{index}"
-            )
-            back = face == "Reverso"
+        # Any card can take an own back: one-sided cards become Front / Back.
+        face = st.radio(
+            "Cara",
+            ("Anverso", "Reverso"),
+            horizontal=True,
+            key=f"custom-face-{index}",
+            help="«Reverso» pone esta imagen detrás de la carta, tenga o no reverso.",
+        )
+        back = face == "Reverso"
         uploaded = st.file_uploader("Imagen", type=CUSTOM_IMAGE_TYPES, key=f"custom-file-{index}")
         url = st.text_input("…o URL de la imagen", key=f"custom-url-{index}")
         if st.button(
@@ -1054,13 +1162,27 @@ def _render_custom_art(
             try:
                 file_name = _save_custom_image(
                     _custom_image_data(uploaded, url),
-                    card.back_name if back else card.name,
+                    (card.back_name or card.name) if back else card.name,
                     ctx.local_dir,
                 )
             except ValueError as exc:
                 st.error(str(exc))
                 return
             _choose_art(index, item, ctx, deck_name, f"{FILE_ART_PREFIX}{file_name}", back=back)
+
+
+def _with_art(card: DeckCard, art: str | None, back: bool) -> DeckCard:
+    """``card`` with ``art`` on one face.
+
+    A back art for a card without an explicit back (one-sided, front-only
+    or with an automatic back) adds the back face, named like the card.
+    """
+    if not back:
+        return card.model_copy(update={"art": art})
+    update: dict = {"back_art": art, "front_only": False}
+    if not card.back_name:
+        update["back_name"], update["back_foil"] = card.name, False
+    return card.model_copy(update=update)
 
 
 def _choose_art(
@@ -1071,7 +1193,7 @@ def _choose_art(
     art: str | None,
     back: bool = False,
 ) -> None:
-    card = item.card.model_copy(update={"back_art" if back else "art": art})
+    card = _with_art(item.card, art, back)
     with st.spinner("Descargando el arte elegido…"):
         updated = _get_exporter(ctx).resolve_images(deck_name, [card])[0]
     if updated.front_path is None or (back and updated.back_path is None):
@@ -1112,7 +1234,10 @@ def _render_card_grid(
 
 
 def _render_preview(
-    current: _Context, dpi: int | None, foil_tone: ToneAdjustment | None = None
+    current: _Context,
+    dpi: int | None,
+    foil_tone: ToneAdjustment | None = None,
+    card_back: Path | None = None,
 ) -> None:
     resolved: list[ResolvedCard] = st.session_state.resolved
     ctx: _Context = st.session_state.context
@@ -1133,7 +1258,7 @@ def _render_preview(
     metrics[2].metric("Dos caras", sum(1 for r in found if r.back_path is not None))
     metrics[3].metric("No encontradas", len(failed))
 
-    _render_pdf_actions(dpi, foil_tone, has_cards=bool(found))
+    _render_pdf_actions(dpi, foil_tone, card_back, has_cards=bool(found))
     if resolved:
         _render_decklist(resolved, ctx, deck_name)
     else:
@@ -1349,18 +1474,26 @@ def _add_cards(
 
 
 def _render_pdf_actions(
-    dpi: int | None, foil_tone: ToneAdjustment | None, has_cards: bool
+    dpi: int | None,
+    foil_tone: ToneAdjustment | None,
+    card_back: Path | None,
+    has_cards: bool,
 ) -> None:
     resolved: list[ResolvedCard] = st.session_state.resolved
     ctx: _Context = st.session_state.context
     deck_name: str = st.session_state.deck_name
 
+    if card_back is not None:
+        st.caption(
+            "🂠 Reverso común activo: las cartas sin reverso propio (salvo «Solo anverso») "
+            "se imprimirán en los PDFs front_/back_ con ese reverso."
+        )
     generate_col, zip_col = st.columns(2)
     if generate_col.button("🖨️ Generar PDFs", type="primary", disabled=not has_cards):
         try:
             quality = "calidad original" if dpi is None else f"{dpi} DPI"
             with st.spinner(f"Generando PDFs ({quality})…"):
-                pdfs = _get_exporter(ctx, dpi, foil_tone).render_pdfs(deck_name, resolved)
+                pdfs = _get_exporter(ctx, dpi, foil_tone, card_back).render_pdfs(deck_name, resolved)
             st.session_state.pdfs = pdfs + [_save_decklist(resolved, ctx, deck_name)]
         except Exception as exc:  # noqa: BLE001 - surface any failure in the UI
             logger.exception("PDF rendering failed")
@@ -1453,10 +1586,10 @@ def main() -> None:
     if flash_warning := st.session_state.pop("flash_warning", None):
         st.toast(flash_warning, icon="⚠️")
 
-    ctx, dpi, foil_tone = _render_sidebar()
+    ctx, dpi, foil_tone, card_back = _render_sidebar()
     _render_deck_input(ctx)
     if "resolved" in st.session_state:
-        _render_preview(ctx, dpi, foil_tone)
+        _render_preview(ctx, dpi, foil_tone, card_back)
         art_index = st.session_state.get("art_dialog")
         if art_index is not None and art_index < len(st.session_state.resolved):
             _art_dialog(art_index)

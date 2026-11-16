@@ -87,6 +87,16 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--card-back",
+        default=None,
+        metavar="IMAGE",
+        help=(
+            "Common back image printed behind every card without a back of its "
+            "own, so the whole deck goes into the front_/back_ PDFs for duplex "
+            "printing. Front-only lines ('/ -') stay single-sided."
+        ),
+    )
+    parser.add_argument(
         "--foil-lighten",
         action="store_true",
         help=(
@@ -201,11 +211,17 @@ def main(argv: list[str] | None = None) -> int:
         logger.error("%s", exc)
         return 2
 
+    card_back = Path(args.card_back) if args.card_back else None
+    if card_back is not None and not card_back.is_file():
+        logger.error("Card back image not found: %s", card_back)
+        return 2
+
     exporter = Exporter(
         strategy=strategy,
         output_base_dir=args.output + f"/{args.tcg}",
         target_dpi=args.dpi,
         foil_tone=_foil_tone(args),
+        default_back=card_back,
         # Cards under a '[lorcana]' / '[local]' ... section use that game.
         strategy_factory=lambda tcg: _make_strategy(tcg, args.local_dir, args.mpc_url),
     )

@@ -152,6 +152,7 @@ class MTGStrategy(TCGStrategy):
         self._last_request_at = 0.0
         self.mpc_min_request_interval = max(0.0, mpc_min_request_interval)
         self._mpc_last_request_at = 0.0
+        self._mpc_unreachable = False
         # Resolved Scryfall card objects, keyed by (normalized name,
         # effective art): shared by the front and back fetches so a
         # double-faced card costs no extra API calls for its back face.
@@ -625,6 +626,8 @@ class MTGStrategy(TCGStrategy):
         spaced by ``mpc_min_request_interval`` and a 429 waits for the
         advertised delay before retrying.
         """
+        if self._mpc_unreachable:
+            return None
         url = f"{self.mpc_url}{endpoint}"
         for attempt in range(self.MPC_RATE_LIMIT_RETRIES + 1):
             self._mpc_throttle()
@@ -635,6 +638,10 @@ class MTGStrategy(TCGStrategy):
                     resp = self._session.get(url, timeout=self.timeout)
             except requests.RequestException as exc:
                 logger.warning("MPC Autofill request to %s failed: %s", endpoint, exc)
+                if isinstance(exc, (requests.ConnectionError, requests.Timeout)):
+                    # Host unreachable: don't wait out the timeout on every card.
+                    self._mpc_unreachable = True
+                    logger.warning("MPC Autofill unreachable; using Scryfall only for this run")
                 return None
             if resp.status_code != 429 or attempt == self.MPC_RATE_LIMIT_RETRIES:
                 return resp
