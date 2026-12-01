@@ -22,11 +22,11 @@ tgc-card-image-downloader/
 │   ├── pdf.py        # PdfWriter: PDF vectorial que incrusta JPEG tal cual y PNG sin pérdida
 │   └── strategies/
 │       ├── base.py   # clase abstracta TCGStrategy + warn_unsupported_art
-│       ├── local.py · lorcana.py · mtg.py · pokemon.py
+│       ├── local.py · lorcana.py · mtg.py · pokemon.py · villainous.py
 │       └── __init__.py   # reexporta las estrategias + __all__
 └── tests/
     ├── mocks.py      # FakeSession/FakeResponse, FakeStrategy, cargadores de fixtures
-    ├── test_local.py · test_lorcana.py · test_mtg.py · test_pokemon.py
+    ├── test_local.py · test_lorcana.py · test_mtg.py · test_pokemon.py · test_villainous.py
     ├── test_exporter.py  # generación de PDFs · test_pdf.py (PdfWriter) · test_parser.py · test_main.py (CLI) · test_app.py (AppTest)
     └── fixtures/     # decks/*.txt, images/, responses/*.html|json, card.png, card_back.png
 ```
@@ -36,10 +36,14 @@ tgc-card-image-downloader/
 - App de línea de comandos: procesa un mazo por ejecución, no hay servidor. UI web opcional con Streamlit (`src/app.py`) que reutiliza el mismo núcleo.
 - Patrón Strategy: `TCGStrategy` (`src/strategies/base.py`) define `fetch_card_image` (abstracto), `fetch_card_back_image` (opcional, devuelve `False` por defecto) y `list_art_options` (opcional, `[]` por defecto; MTG y Lorcana devuelven `ArtOption(value=<marcador [art]>, label, image_url)` para el selector de arte de la web; MTG lista primero todas las imágenes de MPC (`mpc:<id>`, por DPI) y luego Scryfall como `set:num`), más los atributos `name` y `supports_art`.
 - Una estrategia por juego o fuente. `Exporter` recibe la estrategia del mazo inyectada y no depende del juego.
-- Mazos mixtos: una línea `[mtg]` / `[lorcana]` / `[local]` / `[pokemon]` fija `DeckCard.tcg` de las líneas siguientes (sin sección → `None` = estrategia del mazo). `Exporter(strategy_factory=...)` crea una vez la estrategia de cada otro juego (`_strategy_for`); `prefetch` se llama por juego; las imágenes de otro juego llevan prefijo `<tcg>_` (`_game_key`). `format_deck(cards, default_tcg)` solo escribe secciones si alguna carta no es del juego por defecto. `main` valida las secciones (desconocida → código 2) y la web también (`_check_games`).
+- Idioma MTG: `MTGStrategy(language="es")` (CLI `--lang`, web «Idioma de las cartas (MTG)») usa Scryfall en ese idioma (`/cards/<set>/<num>/<lang>`, si no `oracleid:… lang:…`, si no el inglés) y no usa MPC salvo `[mpc:<id>]` explícito (`pin_art`/`prefetch` lo saltan). `TCGStrategy.image_tag` (`lang-es`) se añade a la clave de las imágenes cacheadas para no reutilizar las inglesas.
+- Expansión: `TCGStrategy.expand_card(card)` (opcional, `None` por defecto) sustituye una línea por varias; `Exporter.resolve_images` llama primero a `_expand_cards`, así que lo resuelto (y la decklist guardada) son las líneas expandidas. Villainous (`src/strategies/villainous.py`): `1 <página del villano>` → lee el wikitext por la API de MediaWiki (`api.php`; el HTML está tras Cloudflare), `parse_villain_page` clasifica las imágenes por sección (mazos `… deck` / `fate` con su reverso —imagen antes de la *Card Gallery* que menciona «back»— y las copias de `N Copies`; Realm/Domain; Guide; el resto «other») y las URLs/tamaños salen de `prop=imageinfo` en lotes de 50 (caché `_images`). Las «other» con proporción de carta (0,68–0,76) van como cartas; las demás, a la hoja `other`.
+- Hojas (`DeckCard.sheet`): una sección `[<juego>:<hoja>]` imprime esas líneas a página completa en `<hoja>_<mazo>.pdf` (`sheet_pdf_name`; `_build_sheet_pdf`: una imagen por A4 ajustada a los márgenes, apaisada si la imagen lo es, el reverso en la página siguiente y una en blanco para las que no lo tienen si alguna lo tiene; sin foil ni reverso común). `format_deck` escribe secciones también si hay hojas. En la web cada hoja tiene su pestaña (`_sheet_groups`, `SHEET_TITLES`).
+- Mazos mixtos: una línea `[mtg]` / `[lorcana]` / `[local]` / `[pokemon]` / `[villainous]` fija `DeckCard.tcg` de las líneas siguientes (sin sección → `None` = estrategia del mazo). `Exporter(strategy_factory=...)` crea una vez la estrategia de cada otro juego (`_strategy_for`); `prefetch` se llama por juego; las imágenes de otro juego llevan prefijo `<tcg>_` (`_game_key`). `format_deck(cards, default_tcg)` solo escribe secciones si alguna carta no es del juego por defecto. `main` valida las secciones (desconocida → código 2) y la web también (`_check_games`).
 - Arte propio `[file:<fichero>]` (cualquier juego y cara): el exporter lo copia con la estrategia `local` (carpeta `--local-dir`), sin `pin_art`; el reverso automático se pide con `art=None` (`_strategy_art`). La web lo crea al subir una imagen o pegar una URL (`_save_custom_image`: guarda los bytes tal cual con un hash en el nombre) en el diálogo de arte o en «➕ Añadir cartas» (aquí, varias a la vez: ficheros múltiples y una URL por línea, `_custom_image_sources`). «✂️ Dividir una hoja» (`_render_sheet_splitter`, sin `st.form` para que la vista previa `_sheet_preview` se redibuje) corta una hoja en filas × columnas (+ margen y separación en px, `_sheet_cells` / `_split_sheet`, PNG sin pérdida) y añade cada celda no descartada como `<nombre base> <nº de celda>` con `_custom_card`.
 - Reverso propio en la web: en «📤 Usar una imagen propia» la cara «Reverso» está siempre disponible; si la carta no tiene reverso explícito, `_with_art` le añade `/ <mismo nombre> [file:...]` (y quita `front_only`).
 - «🔄 Rotar» (`_render_rotate` → `_rotate_face`): gira 90° el anverso o el reverso (PNG sin pérdida, `_rotated_image`) y lo guarda como `[file:...]`. Las imágenes horizontales llevan la etiqueta «↔️ horizontal» (`_is_landscape`); el PDF no rota nada por sí mismo.
+- «✂️ Dividir copias» (`_render_split` → `_split_card`, solo si hay más de 1 copia): separa N copias en una entrada nueva justo después, con las mismas imágenes, para cambiarles el arte o pasarlas a foil por separado.
 - Web sin decklist: «➕ Empezar sin decklist» (`_start_empty_deck`) abre una vista previa vacía con «➕ Añadir cartas» desplegado (se escribe `session_state["add-cards-expander"]`; no se cambia su `expanded`, que forma parte de su identidad y lo reiniciaría).
 - Arranque: `python src/main.py ...` o `python -m src.main ...`. Web: `streamlit run src/app.py` o `docker compose up web` (puerto 8501).
 
@@ -83,6 +87,7 @@ tgc-card-image-downloader/
 - PDFs: las fixtures son de 63x88 px, así que el modo original ya es rápido (`target_dpi=50` sigue sirviendo para probar el reescalado); `FakeStrategy` copia `card.png`/`card_back.png` y simula fallos (`known`) y reversos automáticos (`backs`).
 - MTG: usar `MTGStrategy(min_request_interval=0, mpc_min_request_interval=0)` para evitar la espera entre peticiones (Scryfall y MPC).
 - Lorcana se prueba con `api_url=LORCANAJSON_JSON_URL`; la ruta del zip no está cubierta.
+- Villainous: fixtures reales de Dr. Doofenshmirtz (`villainous_doofenshmirtz.json` = `action=parse`, `villainous_imageinfo.json` = `prop=imageinfo`), rutas `action=parse` / `prop=imageinfo` / `static.wikia.nocookie.net`.
 
 ## Añadir una estrategia nueva (p. ej. módulo de enlaces / URLs)
 

@@ -8,7 +8,7 @@ from PIL import Image
 
 from mocks import CARD_BACK_PNG, CARD_PNG, IMAGES_DIR, FakeStrategy, deck
 from src.exporter import Exporter, _source_bleed_mm, estimate_print_dpi
-from src.models import DeckCard
+from src.models import DeckCard, ResolvedCard
 from src.parser import parse_deck_file
 from src.pdf import PdfWriter
 from src.strategies.local import LocalStrategy
@@ -367,3 +367,58 @@ def test_crop_marks_skip_empty_bottom_rows(tmp_path):
     first_row = [(c, 0) for c in range(geo.cols)]
     assert _tick_count(exporter._crop_mark_ops(geo, first_row)) == 2 * 2 * geo.cols + 2 * 2
     assert exporter._crop_mark_ops(geo, []) == ""
+
+
+def _media_boxes(pdf_path) -> list[tuple[float, float]]:
+    return [
+        (round(float(w)), round(float(h)))
+        for w, h in re.findall(rb"/MediaBox \[0 0 ([\d.]+) ([\d.]+)\]", pdf_path.read_bytes())
+    ]
+
+
+def test_sheet_entries_print_one_image_per_page(tmp_path):
+    wide = tmp_path / "realm.png"
+    Image.new("RGB", (400, 100), "red").save(wide)
+    resolved = [
+        ResolvedCard(card=DeckCard(quantity=1, name="Bolt"), front_path=CARD_PNG),
+        ResolvedCard(
+            card=DeckCard(quantity=2, name="Realm", back_name="Back", sheet="realm"),
+            front_path=wide,
+            back_path=wide,
+        ),
+        ResolvedCard(card=DeckCard(quantity=1, name="Page", sheet="realm"), front_path=CARD_PNG),
+    ]
+
+    pdfs = Exporter(FakeStrategy(), str(tmp_path)).render_pdfs("deck", resolved)
+
+    assert [p.name for p in pdfs] == ["deck.pdf", "realm_deck.pdf"]
+    assert _page_count(pdfs[0]) == 1  # the sheet is not in the card grid
+    # 2 copies x (front + back) on landscape A4, then the portrait page and
+    # its blank back so duplex pairs stay aligned.
+    assert _media_boxes(pdfs[1]) == [(842, 595)] * 4 + [(595, 842)] * 2
+
+
+def test_sheets_ignore_the_common_back(tmp_path):
+    resolved = [
+        ResolvedCard(card=DeckCard(quantity=1, name="Guide", sheet="guide"), front_path=CARD_PNG),
+    ]
+
+    exporter = Exporter(FakeStrategy(), str(tmp_path), default_back=CARD_BACK_PNG)
+    pdfs = exporter.render_pdfs("deck", resolved)
+
+    assert [p.name for p in pdfs] == ["guide_deck.pdf"]
+    assert _page_count(pdfs[0]) == 1
+
+
+def test_strategies_can_expand_a_line(tmp_path):
+    class Expanding(FakeStrategy):
+        def expand_card(self, card):
+            if card.name != "Box":
+                return None
+            return [DeckCard(quantity=2 * card.quantity, name="A"), DeckCard(quantity=1, name="B")]
+
+    resolved = Exporter(Expanding(), str(tmp_path)).resolve_images(
+        "deck", [DeckCard(quantity=2, name="Box"), DeckCard(quantity=1, name="C")]
+    )
+
+    assert [(r.card.name, r.card.quantity) for r in resolved] == [("A", 4), ("B", 1), ("C", 1)]

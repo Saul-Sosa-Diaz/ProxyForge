@@ -119,6 +119,19 @@ def test_settings_notice_only_after_changing_settings(tmp_path):
     assert any("otros ajustes" in i.value for i in at.info)
 
 
+def test_sheet_entries_get_their_own_tab_and_pdf(tmp_path):
+    at = _resolve_local_deck(tmp_path, "2 Pikachu\n[local:guide]\n1 Charizard\n1 Pikachu")
+
+    assert _tab_labels(at) == ["🃏 Normales", "📖 Guía"]
+    at = _open_tab(at, "📖 Guía")
+    assert any("2 imágenes · 2 copias" in c.value for c in at.caption)
+
+    _button(at, "Generar PDFs").click().run()
+
+    assert not at.exception
+    assert [p.name for p in at.session_state.pdfs] == ["preview.pdf", "guide_preview.pdf", "preview.txt"]
+
+
 def test_generate_pdf_offers_downloads_per_file(tmp_path):
     at = _resolve_local_deck(tmp_path, "2 Pikachu\n1 Pikachu / Charizard")
 
@@ -242,6 +255,21 @@ def test_move_card_between_regular_and_foil(tmp_path):
     at.session_state["preview-tab"] = "✨ Foil"  # AppTest would resend the old tab
     at.run()
     assert [r.card.foil for r in at.session_state.resolved] == [False, False]
+
+
+def test_split_copies_into_independent_entries(tmp_path):
+    at = _resolve_local_deck(tmp_path, "4 Pikachu\n1 Charizard")
+    assert "split-1" not in [b.key for b in at.button]  # a single copy cannot be split
+
+    at.number_input(key="split-qty-0").set_value(3)
+    at.button(key="split-0").click().run()
+
+    assert not at.exception
+    cards = [r.card for r in at.session_state.resolved]
+    assert [(c.name, c.quantity) for c in cards] == [("Pikachu", 1), ("Pikachu", 3), ("Charizard", 1)]
+
+    _button(at, "Pasar a foil").click().run()  # first card only
+    assert [r.card.foil for r in at.session_state.resolved] == [True, False, False]
 
 
 def _move_sides(at: AppTest, label: str, tab: str) -> AppTest:

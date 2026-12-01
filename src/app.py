@@ -40,7 +40,7 @@ from PIL import Image, ImageDraw, ImageFont
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from src.exporter import PRINT_DPI, Exporter, estimate_print_dpi
+from src.exporter import PRINT_DPI, Exporter, estimate_print_dpi, sheet_pdf_name
 from src.main import _STRATEGY_REGISTRY, _make_strategy
 from src.models import ArtOption, DeckCard, ResolvedCard
 from src.parser import FILE_ART_PREFIX, format_deck, is_file_art, parse_deck_text
@@ -90,6 +90,7 @@ TCG_LABELS = {
     "lorcana": "Disney Lorcana",
     "mtg": "Magic: The Gathering",
     "pokemon": "Pokémon TCG",
+    "villainous": "Disney Villainous (homebrew)",
 }
 
 FAILED_TAB = "⚠️ No encontradas"
@@ -111,6 +112,17 @@ _STACK_CSS = """
 """
 
 
+MTG_LANGUAGES = {
+    None: "Inglés (por defecto)",
+    "es": "Español",
+    "fr": "Français",
+    "de": "Deutsch",
+    "it": "Italiano",
+    "pt": "Português",
+    "ja": "日本語",
+}
+
+
 class _Context(NamedTuple):
     """Settings a preview was resolved with (edits and renders must reuse them).
 
@@ -121,6 +133,7 @@ class _Context(NamedTuple):
     tcg: str
     local_dir: str | None
     output_dir: str
+    language: str | None = None
 
 
 @dataclass(frozen=True)
@@ -130,15 +143,19 @@ class _PdfGroup:
     title: str
     foil: bool
     dual: bool
+    # Full-page entries (DeckCard.sheet) render in their own PDF.
+    sheet: str | None = None
 
     def matches(self, item: ResolvedCard) -> bool:
-        return (
-            item.front_path is not None
-            and item.card.foil == self.foil
-            and (item.back_path is not None) == self.dual
-        )
+        if item.front_path is None or item.card.sheet != self.sheet:
+            return False
+        if self.sheet is not None:
+            return True
+        return item.card.foil == self.foil and (item.back_path is not None) == self.dual
 
     def pdf_names(self, deck_name: str) -> list[str]:
+        if self.sheet is not None:
+            return [sheet_pdf_name(self.sheet, deck_name)]
         prefix = "foil_" if self.foil else ""
         if self.dual:
             return [f"{prefix}front_{deck_name}.pdf", f"{prefix}back_{deck_name}.pdf"]
@@ -151,6 +168,22 @@ PDF_GROUPS = (
     _PdfGroup("🔁 Front / Back", foil=False, dual=True),
     _PdfGroup("✨🔁 Foil Front / Back", foil=True, dual=True),
 )
+
+# Tab titles of the known sheets (others show their name).
+SHEET_TITLES = {
+    "realm": "🗺️ Realm",
+    "guide": "📖 Guía",
+    "other": "🧩 Otras",
+}
+
+
+def _sheet_groups(resolved: list[ResolvedCard]) -> list[_PdfGroup]:
+    """One full-page group per sheet, in deck order."""
+    sheets = dict.fromkeys(item.card.sheet for item in resolved if item.card.sheet)
+    return [
+        _PdfGroup(SHEET_TITLES.get(sheet, f"📄 {sheet}"), foil=False, dual=False, sheet=sheet)
+        for sheet in sheets
+    ]
 
 
 # --- Helpers ---------------------------------------------------------------
@@ -293,16 +326,18 @@ def _get_strategy(ctx: _Context, tcg: str | None = None) -> TCGStrategy:
     """
     tcg = tcg or ctx.tcg
     local_dir = ctx.local_dir if tcg == "local" else None
+    language = ctx.language if tcg == "mtg" else None
     if tcg != ctx.tcg:
         strategies: dict[tuple[str, str | None], TCGStrategy] = st.session_state.setdefault(
             "extra_strategies", {}
         )
-        if (tcg, local_dir) not in strategies:
-            strategies[(tcg, local_dir)] = _make_strategy(tcg, local_dir)
-        return strategies[(tcg, local_dir)]
-    key = (tcg, local_dir)
+        skey = (tcg, local_dir, language) if language else (tcg, local_dir)
+        if skey not in strategies:
+            strategies[skey] = _make_strategy(tcg, local_dir, language=language)
+        return strategies[skey]
+    key = (tcg, local_dir, language) if language else (tcg, local_dir)
     if st.session_state.get("strategy_key") != key:
-        st.session_state.strategy = _make_strategy(tcg, local_dir)
+        st.session_state.strategy = _make_strategy(tcg, local_dir, language=language)
         st.session_state.strategy_key = key
     return st.session_state.strategy
 
@@ -660,9 +695,21 @@ def _render_sidebar() -> tuple[_Context, int | None, ToneAdjustment | None, Path
                 "un DPI fijo genera PDFs más ligeros (300 para borradores)."
             ),
         )
+        language = st.selectbox(
+            "Idioma de las cartas (MTG)",
+            list(MTG_LANGUAGES),
+            format_func=lambda code: MTG_LANGUAGES[code],
+            help=(
+                "Usa el escaneo de Scryfall en ese idioma (la misma impresión si existe, "
+                "si no la más reciente) y la carta en inglés si no hay ninguna. "
+                "Las imágenes de MPC Autofill (inglés) solo se usan si eliges su arte a mano."
+            ),
+        )
         foil_tone = _render_foil_tone()
         card_back = _render_card_back(local_dir)
-    context = _Context(tcg=tcg, local_dir=local_dir, output_dir=output_dir)
+    context = _Context(
+        tcg=tcg, local_dir=local_dir, output_dir=output_dir, language=language
+    )
     return context, dpi, foil_tone, card_back
 
 
@@ -744,8 +791,10 @@ def _render_deck_input(ctx: _Context) -> None:
             ),
             help=(
                 "Las líneas sin sección usan el juego elegido en Ajustes. Una línea "
-                "«[mtg]», «[lorcana]», «[pokemon]» o «[local]» cambia el juego de las "
-                "cartas que vienen debajo, para mezclar juegos en los mismos PDFs."
+                "«[mtg]», «[lorcana]», «[pokemon]», «[villainous]» o «[local]» cambia el "
+                "juego de las cartas que vienen debajo, para mezclar juegos en los mismos "
+                "PDFs. En Villainous basta el nombre de la página del villano en la wiki "
+                "(«1 Dr. Doofenshmirtz»): se descargan sus mazos, el realm y la guía."
             ),
         )
         default_name = DEFAULT_DECK_NAME
@@ -911,6 +960,49 @@ def _render_card(
             st.rerun()
     if item.front_path is not None:
         _render_rotate(index, item)
+    if card.quantity > 1:
+        _render_split(index, item)
+
+
+def _render_split(index: int, item: ResolvedCard) -> None:
+    """Popover that splits a stack of copies in two independent entries."""
+    quantity = item.card.quantity
+    with st.popover("✂️ Dividir copias", width="stretch"):
+        st.caption(
+            "Separa copias en otra entrada para cambiarle el arte o pasarla a foil "
+            "sin afectar al resto."
+        )
+        moved = int(
+            st.number_input(
+                "Copias que pasan a la nueva entrada",
+                min_value=1,
+                max_value=quantity - 1,
+                value=1,
+                step=1,
+                key=f"split-qty-{index}",
+            )
+        )
+        if st.button(
+            f"Dividir en {quantity - moved} + {moved}", key=f"split-{index}", type="primary"
+        ):
+            _split_card(index, moved)
+
+
+def _split_card(index: int, moved: int) -> None:
+    """Split ``moved`` copies of a card into a new entry right after it."""
+    resolved: list[ResolvedCard] = st.session_state.resolved
+    item = resolved[index]
+    quantity = item.card.quantity
+    if not 0 < moved < quantity:
+        return
+    kept = item.model_copy(update={"card": item.card.model_copy(update={"quantity": quantity - moved})})
+    new = item.model_copy(update={"card": item.card.model_copy(update={"quantity": moved})})
+    resolved[index] = kept
+    resolved.insert(index + 1, new)
+    st.session_state.pdfs = []
+    _close_art_dialog()
+    st.session_state.flash = f"{item.card.name}: {quantity - moved} + {moved}"
+    st.rerun()
 
 
 def _render_rotate(index: int, item: ResolvedCard) -> None:
@@ -1267,7 +1359,7 @@ def _render_preview(
 
     groups = [
         (group, [(i, r) for i, r in enumerate(resolved) if group.matches(r)])
-        for group in PDF_GROUPS
+        for group in (*PDF_GROUPS, *_sheet_groups(resolved))
     ]
     groups = [(group, entries) for group, entries in groups if entries]
     labels = [group.title for group, _ in groups] + ([FAILED_TAB] if failed else [])
@@ -1282,19 +1374,26 @@ def _render_preview(
         with tab:
             copies = sum(item.card.quantity for _, item in entries)
             summary_col, move_col = st.columns([3, 1])
-            summary_col.caption(f"{len(entries)} cartas · {copies} copias")
-            target = "normales" if group.foil else "foil"
-            if move_col.button(
-                f"Pasar todas a {target}", key=f"move-all-{group.title}", width="stretch"
-            ):
-                _set_foil([index for index, _ in entries], not group.foil)
+            if group.sheet is not None:
+                summary_col.caption(
+                    f"{len(entries)} imágenes · {copies} copias · una por página A4, "
+                    "ajustada a la página (el reverso, si lo hay, en la página siguiente)"
+                )
+            else:
+                summary_col.caption(f"{len(entries)} cartas · {copies} copias")
+                target = "normales" if group.foil else "foil"
+                if move_col.button(
+                    f"Pasar todas a {target}", key=f"move-all-{group.title}", width="stretch"
+                ):
+                    _set_foil([index for index, _ in entries], not group.foil)
             if group.dual:
                 st.caption(
                     "Cada anverso está delante y su reverso detrás, con el mismo número "
                     "de pareja. Pasa el ratón por encima para traer el reverso delante."
                 )
             _render_downloads(group.pdf_names(deck_name))
-            _render_card_grid(entries, ctx, deck_name, dual=group.dual)
+            dual = group.dual or any(item.back_path is not None for _, item in entries)
+            _render_card_grid(entries, ctx, deck_name, dual=dual)
 
     if failed and tabs[-1].open is not False:
         with tabs[-1]:

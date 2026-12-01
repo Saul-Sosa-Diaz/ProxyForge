@@ -474,3 +474,41 @@ def test_tokens_are_searched_and_matched_by_printing(tmp_path):
     # The token picker lists the tokens (and the fuzzy card hit) of that name.
     values = [o.value for o in strategy.list_art_options("Squirrel (tunf)")]
     assert {"mpc:tok-tblb", "mpc:tok-tunf", "mpc:tok-old"} <= set(values)
+
+
+def _spanish_strategy(routes):
+    routes["img.test"] = image_response()
+    strategy = MTGStrategy(min_request_interval=0, mpc_min_request_interval=0, language="es")
+    strategy._session = FakeSession(routes)
+    return strategy
+
+
+def _spanish_card():
+    card = dict(response_json("mtg_dark_leo.json"))
+    card.update(lang="es", image_uris={"png": "https://img.test/dark-leo-es.png"})
+    return FakeResponse(json_data=card)
+
+
+def _english_card():
+    card = dict(response_json("mtg_dark_leo.json"))
+    card.update(lang="en", set="tmt", collector_number="220")
+    return FakeResponse(json_data=card)
+
+
+def test_language_uses_the_same_printing_in_spanish(tmp_path):
+    strategy = _spanish_strategy({"/cards/tmt/220/es": _spanish_card(), "/cards/tmt/220": _english_card()})
+    assert strategy.image_tag == "lang-es"
+    assert strategy.fetch_card_image("Dark Leo & Shredder (TMT) 220", str(tmp_path / "d.png"))
+    assert "https://img.test/dark-leo-es.png" in strategy._session.calls
+    assert not _mpc_calls(strategy)
+
+
+def test_language_falls_back_to_english_without_a_translation(tmp_path):
+    strategy = _spanish_strategy({"/cards/tmt/220": _english_card()})
+    assert strategy.fetch_card_image("Dark Leo & Shredder (TMT) 220", str(tmp_path / "d.png"))
+    assert "https://img.test/dark-leo.png" in strategy._session.calls
+
+
+def test_language_never_pins_mpc_art():
+    strategy = _spanish_strategy({})
+    assert strategy.pin_art("Dark Leo & Shredder (TMT) 220", None) is None

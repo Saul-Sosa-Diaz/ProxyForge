@@ -29,6 +29,9 @@ class TCGStrategy(ABC):
     # Whether this strategy honors per-card art-variant requests
     # (``DeckCard.art`` / the ``[art]`` decklist marker).
     supports_art: bool = False
+    # Suffix of the cached image file names when the strategy's output
+    # depends on a setting (e.g. MTG language), so changing it refetches.
+    image_tag: str = ""
 
     @abstractmethod
     def fetch_card_image(
@@ -79,6 +82,23 @@ class TCGStrategy(ABC):
             otherwise ``False`` (single-faced card or unresolvable back).
         """
         return False
+
+    def expand_card(self, card: DeckCard) -> list[DeckCard] | None:
+        """Replace one decklist entry by the entries it stands for.
+
+        Called by the exporter before anything else, so a single line can
+        name a whole set of cards (e.g. a Villainous villain expands into
+        its decks, realm and guide). The expanded entries are what gets
+        downloaded and written to the pinned decklist. The default expands
+        nothing. Must not raise.
+
+        Args:
+            card: Decklist entry as written by the user.
+
+        Returns:
+            The entries replacing ``card``, or ``None`` to keep it as is.
+        """
+        return None
 
     def prefetch(self, cards: list[DeckCard]) -> None:
         """Warm the strategy's caches for a whole deck before it is resolved.

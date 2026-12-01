@@ -24,6 +24,7 @@ from src.strategies.local import LocalStrategy
 from src.strategies.lorcana import LorcanaStrategy
 from src.strategies.mtg import MTGStrategy
 from src.strategies.pokemon import PokemonStrategy
+from src.strategies.villainous import VillainousStrategy
 
 logger = logging.getLogger("tcg-downloader")
 
@@ -53,11 +54,13 @@ def _build_parser() -> argparse.ArgumentParser:
         "--tcg",
         "-t",
         required=True,
-        choices=["local", "lorcana", "mtg", "pokemon"],
+        choices=["local", "lorcana", "mtg", "pokemon", "villainous"],
         help=(
             "TCG strategy to apply for image fetching. Decklist lines under a "
-            "'[mtg]' / '[lorcana]' / '[local]' / '[pokemon]' section use that "
-            "game instead, so one deck can mix games."
+            "'[mtg]' / '[lorcana]' / '[local]' / '[pokemon]' / '[villainous]' "
+            "section use that game instead, so one deck can mix games. With "
+            "'villainous' a line naming a villain's wiki page (e.g. "
+            "'1 Dr. Doofenshmirtz') downloads its whole box: decks, realm, guide."
         ),
     )
     parser.add_argument(
@@ -75,6 +78,17 @@ def _build_parser() -> argparse.ArgumentParser:
         help=(
             "MPC Autofill backend URL (mtg strategy only, primary source). "
             f"Default: {MTGStrategy.MPC_DEFAULT_URL}."
+        ),
+    )
+    parser.add_argument(
+        "--lang",
+        default=None,
+        metavar="CODE",
+        help=(
+            "Preferred card language for MTG (Scryfall code: es, fr, de, it, pt, ja...). "
+            "Uses the Scryfall scan in that language (same printing when it exists, "
+            "else the newest one) and the English card when there is none. "
+            "MPC Autofill images (English) are only used for explicit [mpc:<id>] arts."
         ),
     )
     parser.add_argument(
@@ -156,6 +170,7 @@ _STRATEGY_REGISTRY: dict[str, type[TCGStrategy]] = {
     "lorcana": LorcanaStrategy,
     "mtg": MTGStrategy,
     "pokemon": PokemonStrategy,
+    "villainous": VillainousStrategy,
 }
 
 
@@ -163,6 +178,7 @@ def _make_strategy(
     name: str,
     local_dir: str | None,
     mpc_url: str | None = None,
+    language: str | None = None,
 ) -> TCGStrategy:
     cls = _STRATEGY_REGISTRY.get(name)
     if cls is None:
@@ -170,7 +186,7 @@ def _make_strategy(
     if cls is LorcanaStrategy:
         return LorcanaStrategy()
     if cls is MTGStrategy:
-        return MTGStrategy(mpc_url=mpc_url)
+        return MTGStrategy(mpc_url=mpc_url, language=language)
     if cls is LocalStrategy:
         return LocalStrategy(images_dir=local_dir)
     return cls()
@@ -206,7 +222,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     try:
-        strategy = _make_strategy(args.tcg, args.local_dir, args.mpc_url)
+        strategy = _make_strategy(args.tcg, args.local_dir, args.mpc_url, args.lang)
     except ValueError as exc:
         logger.error("%s", exc)
         return 2
@@ -223,7 +239,9 @@ def main(argv: list[str] | None = None) -> int:
         foil_tone=_foil_tone(args),
         default_back=card_back,
         # Cards under a '[lorcana]' / '[local]' ... section use that game.
-        strategy_factory=lambda tcg: _make_strategy(tcg, args.local_dir, args.mpc_url),
+        strategy_factory=lambda tcg: _make_strategy(
+            tcg, args.local_dir, args.mpc_url, args.lang
+        ),
     )
     try:
         pdf_path = exporter.export_deck(deck_name, cards)

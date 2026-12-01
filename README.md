@@ -33,6 +33,7 @@ alongside a print-ready PDF configured to exact physical card dimensions
 - [Output](#-output)
 - [LorcanaJSON Database](#-lorcanajson-database-lorcana)
 - [PkmnCards Naming](#-pkmncards-naming-pokémon)
+- [Villainous Homebrew Wiki](#-villainous-homebrew-wiki-villainous)
 - [Local Images](#-local-images-local)
 - [Print Dimensions](#-print-dimensions)
 - [Running Tests](#-running-tests)
@@ -50,6 +51,7 @@ alongside a print-ready PDF configured to exact physical card dimensions
 | 🃏 **Lorcana** | Queries the **LorcanaJSON** API on every run, and falls back to scraping `lorcana.gg`; `[art]` decklist markers select the card art (default: most premium available) |
 | ⚡ **Pokémon** | Scrapes [`pkmncards.com`](https://pkmncards.com) search to pick the right printing among many reprints |
 | 🔮 **Magic: The Gathering** | Uses the [MPC Autofill](https://mpcfill.com) full-resolution community scan of exactly the decklist printing (`(SET) number` → `Name [SET] {number}`) or the `[mpc:<id>]` image picked in the web UI; otherwise queries the [Scryfall API](https://scryfall.com/docs/api) live (exact + fuzzy name lookup, collector-number lookup, variant/base art search, high-res `png` imagery) with a search fallback and a final [Moxfield](https://moxfield.com) fallback |
+| 😈 **Disney Villainous (homebrew)** | One line per villain (`1 Dr. Doofenshmirtz`) downloads its whole box from the [homebrew fandom wiki](https://disney-villainous-homebrew.fandom.com): Villain / Fate decks with their backs and copies, realm, guide and extra images, the non-card ones as full-page PDFs |
 | 💾 **Local** | Resolves cards from your own image files on disk; the card name is the local file name |
 | ♻️ **De-duplication** | Each unique card is downloaded only once, regardless of `quantity` |
 | 📁 **Auto-organization** | Output subfolder named after the deck file |
@@ -138,7 +140,7 @@ card between both and update the decklist.
 
 ### 🎲 Mixing games in one deck
 
-A line with just `[mtg]`, `[lorcana]`, `[pokemon]` or `[local]` switches the
+A line with just `[mtg]`, `[lorcana]`, `[pokemon]`, `[villainous]` or `[local]` switches the
 game for the lines below it. Lines before any section use `--tcg` (or the
 game chosen in the web UI). Every card goes into the same PDFs, so you can
 fill whole sheets with cards from several games:
@@ -263,7 +265,7 @@ quick test prints). Set `PROXYFORGE_OUTPUT_DIR` to change the default output fol
 | --- | --- | --- | --- |
 | `--input` | `-i` | _required_ | Path to the standard `.txt` deck file. |
 | `--output` | `-o` | `/app/output` | Base output directory. |
-| `--tcg` | `-t` | _required_ | TCG strategy to apply (`lorcana`, `pokemon`, `mtg`, `local`). Lines under a `[game]` section use that game instead ([mixing games](#-mixing-games-in-one-deck)). |
+| `--tcg` | `-t` | _required_ | TCG strategy to apply (`lorcana`, `pokemon`, `mtg`, `villainous`, `local`). Lines under a `[game]` section use that game instead ([mixing games](#-mixing-games-in-one-deck)). |
 | `--local-dir` | | `input/images` | Directory with local card images (`local` cards and `[file:…]` images of any game). Card names in the decklist must match the local file names. |
 | `--mpc-url` | | `https://mpcfill.com` | MPC Autofill backend URL (MTG `[mpc:<id>]` images and art picker). |
 | `--dpi` | | original | Resample every card to this DPI (e.g. `800`, `300` for drafts, high-quality JPEG). By default the PDF embeds the downloaded images as-is: JPEGs byte for byte, PNGs losslessly. |
@@ -534,6 +536,47 @@ match:
 
 ---
 
+## 😈 Villainous Homebrew Wiki (Villainous)
+
+The `villainous` strategy reads the
+**[Disney Villainous homebrew wiki](https://disney-villainous-homebrew.fandom.com)**
+through its MediaWiki API (the HTML pages are behind a Cloudflare check).
+Write one line per villain, with the title of its wiki page:
+
+```text
+1 Dr. Doofenshmirtz
+```
+
+The line is expanded into every image of the page, classified by section:
+
+| Section | Printed as |
+| --- | --- |
+| Villain deck / Fate deck (and any other `… deck`, e.g. Anomaly) | Cards with the deck's card back (`front_` / `back_<deck>.pdf`); copies from the `N Copies:` markers of the *Card Gallery* |
+| Realm (or Domain) | `realm_<deck>.pdf`: one board per landscape A4 page, its back on the next page |
+| Villain Guide | `guide_<deck>.pdf`: one page per A4 page |
+| Anything else (selector, movers, tokens, special cards…) | Card-shaped portrait images as cards; the rest in `other_<deck>.pdf` |
+
+A quantity greater than 1 multiplies every entry (two copies of the box). The
+pinned decklist in `output/villainous/<deck>/<deck>.txt` lists every image
+file explicitly, so you can remove or repeat entries and run it again:
+
+```text
+[villainous]
+4 Trap (Dr Doofenshmirtz).png / DoofVillainBack.png
+2 A Platypus.png / DoofFateBack.png
+[villainous:realm]
+1 Doofenshmirtz Realm Front.png / Doofenshmirtz Realm Back.png
+[villainous:guide]
+1 Doof Villain Guide-1.png
+[villainous:other]
+1 Doof selector.png
+```
+
+A `[<game>:<sheet>]` section (any game) prints its lines as full pages in
+`<sheet>_<deck>.pdf` instead of the card grid.
+
+---
+
 ## 💾 Local Images (Local)
 
 The `local` strategy skips every remote source and resolves cards from a
@@ -638,6 +681,7 @@ python -m pytest -k lorcana               # tests matching a keyword
 | `tests/test_lorcana.py` | LorcanaJSON lookup, default / `[base]` art selection and `lorcana.gg` fallback |
 | `tests/test_mtg.py` | MPC Autofill `[mpc:<id>]` images and rate limits, Scryfall collector-number and named lookups, double-faced backs and Moxfield fallback |
 | `tests/test_pokemon.py` | pkmncards.com search, best-match selection and card-page fallback |
+| `tests/test_villainous.py` | Villain page classification (decks, backs, copies, realm, guide, extras), expansion, batched image lookups, full export |
 | `tests/test_local.py` | Local image resolution (exact, case-insensitive, with extension, missing files) |
 | `tests/test_parser.py` | Decklist text parsing and formatting: markers, `[game]` sections, `[file:…]` images |
 | `tests/test_main.py` | CLI: mixed-game decks and unknown sections |

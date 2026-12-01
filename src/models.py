@@ -67,6 +67,15 @@ class DeckCard(BaseModel):
             "can mix games. None uses the deck's strategy (--tcg / web selector)."
         ),
     )
+    sheet: str | None = Field(
+        default=None,
+        description=(
+            "Print this entry as full pages (one image per A4 page, scaled to fit) "
+            "in '<sheet>_<deck>.pdf' instead of the 63x88 mm card grid, e.g. "
+            "Villainous realm boards and guides. Set by a '[<game>:<sheet>]' "
+            "section line ('[villainous:realm]')."
+        ),
+    )
 
 
 class ArtOption(BaseModel):

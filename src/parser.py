@@ -66,8 +66,13 @@ FILE_ART_PREFIX = "file:"
 _FILE_ART = re.compile(r"^file\s*:\s*(?P<file>[^\[\]/\\|]*[^\[\]/\\|\s])$", re.IGNORECASE)
 
 # Section line choosing the game of the cards below it, so one deck can mix
-# strategies: '[mtg]', '[lorcana]', '[local]', '[pokemon]'.
-_SECTION = re.compile(r"^\[\s*(?P<tcg>[a-z][a-z0-9_-]*)\s*\]$", re.IGNORECASE)
+# strategies: '[mtg]', '[lorcana]', '[local]', '[pokemon]', '[villainous]'.
+# An optional ':<sheet>' prints those lines as full pages in their own PDF
+# ('[villainous:realm]', see DeckCard.sheet).
+_SECTION = re.compile(
+    r"^\[\s*(?P<tcg>[a-z][a-z0-9_-]*)\s*(?::\s*(?P<sheet>[a-z][a-z0-9_-]*)\s*)?\]$",
+    re.IGNORECASE,
+)
 
 # Back face written as '/ -': print the front only ('1 Delver of Secrets / -').
 FRONT_ONLY_BACK = "-"
@@ -316,6 +321,9 @@ def parse_deck_file(file_path: str, default_tcg: str | None = None) -> tuple[str
         1 Hades - King of Olympus [enchanted]
         [local]
         3 my_token.png
+
+    ``[<game>:<sheet>]`` also sets ``DeckCard.sheet``: those lines print as
+    full pages in ``<sheet>_<deck>.pdf`` (``[villainous:realm]``).
     """
     path = Path(file_path)
     with path.open("r", encoding="utf-8") as f:
@@ -328,20 +336,21 @@ def format_deck(cards: Iterable[DeckCard], default_tcg: str | None = None) -> st
     Each entry becomes ``<qty> <name> [art] *F* [/ <back> [art] *F*]`` so the
     output can be fed to the CLI or the web UI to rebuild the same deck.
 
-    A ``[tcg]`` section line is written wherever the game changes (cards
-    without ``tcg`` count as ``default_tcg``); a deck whose cards all belong
-    to ``default_tcg`` is written without sections.
+    A ``[tcg]`` section line (``[tcg:sheet]`` for full-page entries) is
+    written wherever the game or sheet changes (cards without ``tcg`` count
+    as ``default_tcg``); a deck whose cards all belong to ``default_tcg``
+    and to no sheet is written without sections.
     """
     cards = list(cards)
-    games = [card.tcg or default_tcg for card in cards]
-    if set(games) <= {default_tcg}:
+    sections = [(card.tcg or default_tcg, card.sheet) for card in cards]
+    if set(sections) <= {(default_tcg, None)}:
         return "".join(f"{format_deck_line(card)}\n" for card in cards)
     lines: list[str] = []
-    section: str | None = None
-    for card, game in zip(cards, games):
-        if game is not None and game != section:
-            lines.append(f"[{game}]")
-            section = game
+    current: tuple[str | None, str | None] | None = None
+    for card, (game, sheet) in zip(cards, sections):
+        if game is not None and (game, sheet) != current:
+            lines.append(f"[{game}:{sheet}]" if sheet else f"[{game}]")
+            current = (game, sheet)
         lines.append(format_deck_line(card))
     return "".join(f"{line}\n" for line in lines)
 
@@ -386,6 +395,7 @@ def parse_deck_lines(lines: Iterable[str], default_tcg: str | None = None) -> li
     """
     cards: list[DeckCard] = []
     tcg = default_tcg
+    sheet: str | None = None
     for raw_line in lines:
         line = raw_line.strip()
         if not line:
@@ -393,6 +403,7 @@ def parse_deck_lines(lines: Iterable[str], default_tcg: str | None = None) -> li
         section = _SECTION.match(line)
         if section:
             tcg = section.group("tcg").lower()
+            sheet = section.group("sheet").lower() if section.group("sheet") else None
             continue
         match = re.match(r"^(\d+)\s+(.+)$", line)
         if not match:
@@ -430,6 +441,7 @@ def parse_deck_lines(lines: Iterable[str], default_tcg: str | None = None) -> li
                 back_foil=back_foil,
                 front_only=front_only,
                 tcg=tcg,
+                sheet=sheet,
             )
         )
     return cards

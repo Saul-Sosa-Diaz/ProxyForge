@@ -143,7 +143,12 @@ class MTGStrategy(TCGStrategy):
         min_request_interval: float = DEFAULT_MIN_REQUEST_INTERVAL,
         mpc_url: str | None = None,
         mpc_min_request_interval: float = MPC_DEFAULT_MIN_REQUEST_INTERVAL,
+        language: str | None = None,
     ) -> None:
+        # Preferred Scryfall language code ('es', 'ja'...); None / 'en' = English.
+        lang = (language or "").strip().lower()
+        self.language = None if lang in ("", "en") else lang
+        self.image_tag = f"lang-{self.language}" if self.language else ""
         self.api_url = (api_url or self.SCRYFALL_API_URL).rstrip("/")
         self.mpc_url = (mpc_url or self.MPC_DEFAULT_URL).rstrip("/")
         self.timeout = timeout
@@ -203,7 +208,8 @@ class MTGStrategy(TCGStrategy):
         # unless '[scryfall:<art>]' asks for the official Scryfall image.
         forced = _is_forced_scryfall(art)
         art = _scryfall_art(art)
-        same = None if forced else self._mpc_same_printing(card_name, art)
+        # MPC images are English: a preferred language goes through Scryfall.
+        same = None if forced or self.language else self._mpc_same_printing(card_name, art)
         same_url = self._mpc_image_url(same) if same is not None else None
         if same_url:
             _log_mpc_choice(card_name, same)
@@ -266,7 +272,7 @@ class MTGStrategy(TCGStrategy):
         ``Name [SET] {number}`` get that image pinned, so the saved decklist
         reproduces it; every other line keeps its marker (Scryfall).
         """
-        if _mpc_identifier(art) is not None or _is_forced_scryfall(art):
+        if _mpc_identifier(art) is not None or _is_forced_scryfall(art) or self.language:
             return art
         card = self._mpc_same_printing(card_name, _scryfall_art(art))
         if card is None:
@@ -313,11 +319,19 @@ class MTGStrategy(TCGStrategy):
                 identifier = _mpc_identifier(art)
                 if identifier is not None:
                     identifiers.append(identifier)
-                elif not _is_forced_scryfall(art) and _printing_target(name, art)[1]:
+                elif (
+                    not self.language
+                    and not _is_forced_scryfall(art)
+                    and _printing_target(name, art)[1]
+                ):
                     names.append(_parse_card_reference(name)[0])
             if not card.back_name and not card.front_only and (
                 _mpc_identifier(card.art) is not None
-                or (not _is_forced_scryfall(card.art) and _printing_target(card.name, card.art)[1])
+                or (
+                    not self.language
+                    and not _is_forced_scryfall(card.art)
+                    and _printing_target(card.name, card.art)[1]
+                )
             ):
                 back_name = self._mpc_back_name(_parse_card_reference(card.name)[0])
                 if back_name:
@@ -701,8 +715,40 @@ class MTGStrategy(TCGStrategy):
         """
         key = (_normalize(card_name), art)
         if key not in self._card_cache:
-            self._card_cache[key] = self._lookup_scryfall_card(card_name, art)
+            card = self._lookup_scryfall_card(card_name, art)
+            if card is not None and self.language:
+                card = self._localized_card(card, card_name)
+            self._card_cache[key] = card
         return self._card_cache[key]
+
+    def _localized_card(self, card: dict[str, Any], card_name: str) -> dict[str, Any]:
+        """The same printing in the preferred language, else the newest print
+        in it, else ``card`` itself (English)."""
+        if card.get("lang") == self.language:
+            return card
+        set_code, number = card.get("set"), card.get("collector_number")
+        if set_code and number:
+            endpoint = (
+                f"/cards/{requests.utils.quote(str(set_code))}"
+                f"/{requests.utils.quote(str(number))}/{self.language}"
+            )
+            localized = self._api_get(endpoint, {})
+            if localized and localized.get("image_status") != "missing":
+                return localized
+        oracle_id = card.get("oracle_id")
+        if oracle_id:
+            prints = self._search_all_prints(
+                f"oracleid:{oracle_id} lang:{self.language}"
+            )
+            prints = [c for c in prints if c.get("image_status") != "missing"]
+            if prints:
+                return prints[0]
+        logger.info(
+            "Card '%s' has no '%s' printing; using the English one.",
+            card_name,
+            self.language,
+        )
+        return card
 
     def _lookup_scryfall_card(
         self, card_name: str, art: str | None = None

@@ -172,6 +172,10 @@ class Exporter:
         image file. Entries without an explicit ``/ Back`` ask the strategy
         for an automatic back face (e.g. MTG double-faced cards).
 
+        Entries a strategy expands (:meth:`TCGStrategy.expand_card`, e.g. a
+        Villainous villain line) are first replaced by the entries they
+        stand for.
+
         Args:
             deck_name: Deck name; selects the output subfolder.
             cards: Decklist entries in deck order.
@@ -179,11 +183,12 @@ class Exporter:
                 before each entry is resolved.
 
         Returns:
-            One :class:`ResolvedCard` per entry in deck order, including
-            failed ones (``front_path is None``).
+            One :class:`ResolvedCard` per (expanded) entry in deck order,
+            including failed ones (``front_path is None``).
         """
         images_dir = self.output_base / deck_name / "images"
         images_dir.mkdir(parents=True, exist_ok=True)
+        cards = self._expand_cards(cards)
         # Let each strategy batch its lookups (e.g. one MPC search per deck).
         self._prefetch(cards)
         unique: dict[str, Path] = {}
@@ -221,6 +226,10 @@ class Exporter:
         With ``default_back`` every card without a back of its own (except
         front-only ones) is double-sided with that common back.
 
+        Entries with a ``DeckCard.sheet`` are not cards: each sheet becomes
+        ``<sheet>_<deck_name>.pdf`` with one image per page (see
+        :meth:`_build_sheet_pdf`).
+
         Args:
             deck_name: Deck name; selects the output subfolder and PDF names.
             resolved: Output of :meth:`resolve_images` (possibly edited).
@@ -228,7 +237,7 @@ class Exporter:
 
         Returns:
             Every PDF written, regular before foil and, within a finish,
-            single-sided before the front/back pair.
+            single-sided before the front/back pair; sheets last.
 
         Raises:
             RuntimeError: If no entry has a front image to render.
@@ -241,7 +250,7 @@ class Exporter:
             group = [
                 (r.front_path, self._back_of(r), r.card.quantity)
                 for r in resolved
-                if r.front_path is not None and r.card.foil == foil
+                if r.front_path is not None and r.card.foil == foil and r.card.sheet is None
             ]
             if not group:
                 logger.debug("Deck '%s' has no %s cards.", deck_name, tag)
@@ -255,6 +264,15 @@ class Exporter:
                 logger.info("%s written to %s", tag, pdf_path)
                 pdf_paths.append(pdf_path)
             pdf_paths.extend(self._emit_dual_pdfs(deck_dir, deck_name, duals, foil=foil))
+        sheets: dict[str, list[ResolvedCard]] = {}
+        for item in resolved:
+            if item.card.sheet and item.front_path is not None:
+                sheets.setdefault(item.card.sheet, []).append(item)
+        for sheet, items in sheets.items():
+            pdf_path = deck_dir / sheet_pdf_name(sheet, deck_name)
+            self._build_sheet_pdf(items, pdf_path)
+            logger.info("Sheet '%s' PDF written to %s", sheet, pdf_path)
+            pdf_paths.append(pdf_path)
         if not pdf_paths:
             raise RuntimeError("No images available to build the PDF.")
         return pdf_paths
@@ -337,6 +355,15 @@ class Exporter:
                 return None
         return self._strategies[tcg]
 
+    def _expand_cards(self, cards: list[DeckCard]) -> list[DeckCard]:
+        """Replace the entries a strategy expands (see :meth:`TCGStrategy.expand_card`)."""
+        expanded: list[DeckCard] = []
+        for card in cards:
+            strategy = self._strategy_for(self._game_of(card))
+            entries = strategy.expand_card(card) if strategy is not None else None
+            expanded.extend(entries or [card])
+        return expanded
+
     def _prefetch(self, cards: list[DeckCard]) -> None:
         """Let each strategy batch the lookups of its own cards.
 
@@ -378,6 +405,11 @@ class Exporter:
         key = _image_key(name, art) if own_file else _game_key(tcg, name, art)
         if key in unique:
             return unique[key]
+        tag = "" if own_file else getattr(self._strategy_for(tcg), "image_tag", "")
+        if tag:
+            key = f"{key}_{tag}"
+            if key in unique:
+                return unique[key]
         image_path = images_dir / f"{key}.png"
         if not image_path.exists():
             logger.info("Fetching image for '%s'...", name)
@@ -479,6 +511,8 @@ class Exporter:
         is stored next to the front image under ``<front key>_back.png``.
         """
         key = f"{_game_key(tcg, name, art)}_back"
+        if strategy.image_tag:
+            key = f"{key}_{strategy.image_tag}"
         if key in unique:
             return unique[key]
         image_path = images_dir / f"{key}.png"
@@ -678,6 +712,58 @@ class Exporter:
             writer.add_page(geo.page_w, geo.page_h, "\n".join(ops))
         writer.save(pdf_path)
 
+    def _build_sheet_pdf(self, items: list[ResolvedCard], pdf_path: Path) -> None:
+        """Render full-page entries: one image per page, scaled to fit.
+
+        Each copy of an entry prints its front, then its back on the next
+        page, so duplex printing puts the back behind the front. When some
+        entry of the sheet has a back, the others get a blank back page to
+        keep that pairing. Landscape images (e.g. a Villainous realm) use a
+        landscape page. Foil and ``default_back`` do not apply to sheets.
+        """
+        duplex = any(item.back_path is not None for item in items)
+        writer = PdfWriter()
+        for item in items:
+            for _ in range(item.card.quantity):
+                page_w, page_h = self._sheet_page(writer, item.front_path)
+                if not duplex:
+                    continue
+                if item.back_path is not None and item.back_path.exists():
+                    self._sheet_page(writer, item.back_path)
+                else:
+                    writer.add_page(page_w, page_h, "")
+        writer.save(pdf_path)
+
+    def _sheet_page(self, writer: PdfWriter, image_path: Path) -> tuple[float, float]:
+        """Add a page showing ``image_path`` centered within the margins.
+
+        Returns:
+            The page size in points.
+        """
+        with Image.open(image_path) as img:
+            width_px, height_px = img.size
+        portrait = (self.page_width_mm, self.page_height_mm)
+        page_w_mm, page_h_mm = portrait[::-1] if width_px > height_px else portrait
+        mm_per_px = min(
+            (page_w_mm - 2 * self.page_margin_mm) / width_px,
+            (page_h_mm - 2 * self.page_margin_mm) / height_px,
+        )
+        w_mm, h_mm = width_px * mm_per_px, height_px * mm_per_px
+        size = None
+        if self.target_dpi:
+            target = (
+                round(w_mm * self.target_dpi / MM_PER_INCH),
+                round(h_mm * self.target_dpi / MM_PER_INCH),
+            )
+            if target[0] < width_px:  # only ever downscale
+                size = target
+        name = writer.add_image(image_path, size)
+        x, y = (page_w_mm - w_mm) / 2, (page_h_mm - h_mm) / 2
+        page_w, page_h = _mm_to_pt(page_w_mm), _mm_to_pt(page_h_mm)
+        matrix = (_mm_to_pt(w_mm), 0, 0, _mm_to_pt(h_mm), _mm_to_pt(x), _mm_to_pt(y))
+        writer.add_page(page_w, page_h, draw_image_ops(name, matrix))
+        return page_w, page_h
+
     def _flatten_slots(self, expanded: Iterable[tuple[Path, int]]) -> list[Path]:
         """Expand ``(image_path, quantity)`` into a flat list of per-card slots."""
         slots: list[Path] = []
@@ -874,6 +960,11 @@ def _source_bleed_mm(image_path: Path) -> float:
     bleed = (width / px_per_mm - CARD_WIDTH_MM) / 2
     low, high = SOURCE_BLEED_RANGE_MM
     return bleed if low <= bleed <= high else 0.0
+
+
+def sheet_pdf_name(sheet: str, deck_name: str) -> str:
+    """File name of the full-page PDF of ``sheet`` (``realm_<deck>.pdf``)."""
+    return f"{_sanitize_filename(sheet)}_{deck_name}.pdf"
 
 
 def _sanitize_filename(name: str) -> str:

@@ -108,3 +108,27 @@ def test_file_marker_keeps_the_file_name_on_any_face():
     assert (card.name, card.art, card.foil) == ("Lightning Bolt", "file:Lightning Bolt-1A2b3c.png", True)
     assert (card.back_name, card.back_art) == ("Mountain", "file:My Mountain.jpg")
     assert format_deck([card]) == text.replace("[FILE: ", "[file:")
+
+
+def test_sheet_sections_mark_full_page_entries():
+    text = "1 Bolt\n[villainous:Realm]\n1 Realm.png / Realm Back.png\n[villainous]\n2 Behold.png\n"
+
+    cards = parse_deck_text(text, default_tcg="mtg")
+
+    assert [(c.tcg, c.sheet) for c in cards] == [
+        ("mtg", None),
+        ("villainous", "realm"),
+        ("villainous", None),
+    ]
+    assert format_deck(cards, default_tcg="mtg") == "[mtg]\n" + text.replace("Realm]", "realm]")
+
+
+def test_format_deck_writes_sheet_sections_of_the_deck_game():
+    cards = [
+        DeckCard(quantity=2, name="Behold.png"),
+        DeckCard(quantity=1, name="Guide 1.png", sheet="guide"),
+    ]
+
+    text = format_deck(cards, default_tcg="villainous")
+
+    assert text == "[villainous]\n2 Behold.png\n[villainous:guide]\n1 Guide 1.png\n"
