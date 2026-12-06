@@ -354,6 +354,7 @@ def _get_exporter(
         target_dpi=dpi,
         foil_tone=foil_tone,
         default_back=card_back,
+        merge_faces=bool(st.session_state.get("merge-faces", False)),
         strategy_factory=lambda tcg: _get_strategy(ctx, tcg),
     )
 
@@ -703,6 +704,16 @@ def _render_sidebar() -> tuple[_Context, int | None, ToneAdjustment | None, Path
                 "Usa el escaneo de Scryfall en ese idioma (la misma impresión si existe, "
                 "si no la más reciente) y la carta en inglés si no hay ninguna. "
                 "Las imágenes de MPC Autofill (inglés) solo se usan si eliges su arte a mano."
+            ),
+        )
+        st.checkbox(
+            "📑 Reversos en el mismo PDF",
+            key="merge-faces",
+            help=(
+                "Pone los anversos de las cartas Front / Back en el PDF normal (o foil), "
+                "junto a las de una cara, y genera back_… con los reversos solo en sus "
+                "huecos (el resto en blanco): imprime el PDF, da la vuelta a la hoja e "
+                "imprime el back. Ahorra hojas si pocas cartas tienen reverso."
             ),
         )
         foil_tone = _render_foil_tone()

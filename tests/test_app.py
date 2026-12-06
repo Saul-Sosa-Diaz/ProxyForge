@@ -590,7 +590,7 @@ def test_foil_lightening_is_passed_to_the_exporter(tmp_path, monkeypatch):
 
     monkeypatch.setattr(Exporter, "render_pdfs", spy)
     at = _resolve_local_deck(tmp_path, "1 Pikachu *F*")
-    at.sidebar.checkbox[0].check().run()
+    next(c for c in at.sidebar.checkbox if "Aclarar foils" in c.label).check().run()
     at.sidebar.slider[0].set_value(20).run()
 
     _button(at, "Generar PDFs").click().run()

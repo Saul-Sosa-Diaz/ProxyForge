@@ -101,6 +101,16 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--merge-faces",
+        action="store_true",
+        help=(
+            "Put the fronts of double-sided cards in the regular PDF, next to the "
+            "single-sided ones, and write back_<deck>.pdf with the backs only in "
+            "their slots (blank elsewhere): print the PDF, flip the sheet and "
+            "print the back. Saves sheets when few cards are double-sided."
+        ),
+    )
+    parser.add_argument(
         "--card-back",
         default=None,
         metavar="IMAGE",
@@ -238,6 +248,7 @@ def main(argv: list[str] | None = None) -> int:
         target_dpi=args.dpi,
         foil_tone=_foil_tone(args),
         default_back=card_back,
+        merge_faces=args.merge_faces,
         # Cards under a '[lorcana]' / '[local]' ... section use that game.
         strategy_factory=lambda tcg: _make_strategy(
             tcg, args.local_dir, args.mpc_url, args.lang

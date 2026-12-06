@@ -91,6 +91,7 @@ class Exporter:
         strategy_factory: Callable[[str], TCGStrategy] | None = None,
         foil_tone: ToneAdjustment | None = None,
         default_back: Path | None = None,
+        merge_faces: bool = False,
     ) -> None:
         """Configure the exporter.
 
@@ -109,6 +110,12 @@ class Exporter:
                 goes into the front/back PDFs. Cards with their own back keep
                 it and front-only cards (``/ -``) stay single-sided. ``None``
                 prints those cards single-sided.
+            merge_faces: Put the fronts of double-sided cards in the same
+                PDF as the single-sided ones (``<deck>.pdf``, ``foil_`` for
+                foils) instead of a separate ``front_`` PDF, so a few
+                double-sided cards do not waste a whole sheet. Their backs go
+                to ``back_<deck>.pdf``, mirrored, with blank slots where a card
+                has no back: print the fronts, flip the sheet, print the backs.
         """
         self.strategy = strategy
         self.strategy_factory = strategy_factory
@@ -121,6 +128,7 @@ class Exporter:
         self.target_dpi = target_dpi
         self.foil_tone = foil_tone
         self.default_back = default_back
+        self.merge_faces = merge_faces
 
     # ------------------------------------------------------------------
     # Public API
@@ -258,6 +266,14 @@ class Exporter:
             singles = [(f, q) for f, b, q in group if b is None]
             duals = [(f, b, q) for f, b, q in group if b is not None]
             tone = self.foil_tone if foil else None
+            if self.merge_faces and duals:
+                # One front PDF with every card; the back PDF only has the
+                # backs of the double-sided ones (blank slots elsewhere).
+                merged = duals + [(f, None, q) for f, q in singles]
+                pdf_paths.extend(
+                    self._emit_dual_pdfs(deck_dir, deck_name, merged, foil=foil, merged=True)
+                )
+                continue
             if singles:
                 pdf_path = deck_dir / f"{prefix}{deck_name}.pdf"
                 self._build_pdf(singles, pdf_path, tone)
@@ -296,8 +312,13 @@ class Exporter:
         deck_name: str,
         duals: list[tuple[Path, Path | None, int]],
         foil: bool,
+        merged: bool = False,
     ) -> list[Path]:
         """Emit the separated double-sided PDFs for one finish.
+
+        With ``merged`` the front PDF is the regular one (``<deck>.pdf``) and
+        ``duals`` also holds single-sided cards (back ``None``, blank slot in
+        the back PDF); double-sided ones come first so the back PDF is short.
 
         Returns the PDFs written (front, then back when any back image
         exists); empty when there is nothing to render. ``duals`` holds
@@ -309,6 +330,8 @@ class Exporter:
             return []
         tag = "Foil dual-sided" if foil else "Dual-sided"
         prefix = "foil_front_" if foil else "front_"
+        if merged:
+            prefix = "foil_" if foil else ""
         back_prefix = "foil_back_" if foil else "back_"
         front_flat, back_flat = self._expand_paired_slots(duals)
         front_flat, back_flat = self._drop_missing_fronts(front_flat, back_flat)

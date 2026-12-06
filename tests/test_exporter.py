@@ -65,6 +65,27 @@ def test_explicit_back_creates_front_and_back_pdfs(tmp_path):
     assert not (tmp_path / "deck" / "deck.pdf").exists()
 
 
+def test_merge_faces_puts_backs_in_a_sparse_back_pdf(tmp_path):
+    cards = [DeckCard(quantity=3, name="Bolt"), DeckCard(quantity=2, name="Delver", back_name="Insectile")]
+    exporter = Exporter(FakeStrategy(), str(tmp_path), target_dpi=LOW_DPI, merge_faces=True)
+    resolved = exporter.resolve_images("deck", cards)
+
+    paths = exporter.render_pdfs("deck", resolved)
+
+    deck = tmp_path / "deck"
+    assert paths == [deck / "deck.pdf", deck / "back_deck.pdf"]
+    assert _page_count(deck / "deck.pdf") == 1  # 5 fronts, single and double sided together
+    assert _page_count(deck / "back_deck.pdf") == 1
+    assert not (deck / "front_deck.pdf").exists()
+
+
+def test_merge_faces_without_double_sided_cards_changes_nothing(tmp_path):
+    exporter = Exporter(FakeStrategy(), str(tmp_path), target_dpi=LOW_DPI, merge_faces=True)
+    resolved = exporter.resolve_images("deck", [DeckCard(quantity=2, name="Bolt")])
+
+    assert exporter.render_pdfs("deck", resolved) == [tmp_path / "deck" / "deck.pdf"]
+
+
 def test_automatic_back_from_strategy(tmp_path):
     _export(FakeStrategy(backs={"Delver"}), tmp_path, [DeckCard(quantity=1, name="Delver")])
     assert (tmp_path / "deck" / "front_deck.pdf").exists()
