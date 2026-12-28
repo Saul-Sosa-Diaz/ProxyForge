@@ -22,6 +22,7 @@ import logging
 import os
 import re
 import sys
+import tempfile
 import threading
 import time
 import zipfile
@@ -394,15 +395,14 @@ def _edited_card(
     return card.model_copy(update=update)
 
 
-def _art_options(ctx: _Context, card: DeckCard) -> list[ArtOption]:
-    """Art options of a card, fetched once per session."""
+def _art_options(ctx: _Context, game: str, name: str) -> list[ArtOption]:
+    """Art options of a card of ``game``, fetched once per session."""
     cache: dict[tuple[str, str], list[ArtOption]] = st.session_state.setdefault(
         "art_options", {}
     )
-    game = _card_game(card, ctx)
-    key = (game, card.name)
+    key = (game, name)
     if key not in cache:
-        cache[key] = _get_strategy(ctx, game).list_art_options(card.name)
+        cache[key] = _get_strategy(ctx, game).list_art_options(name)
     return cache[key]
 
 
@@ -810,6 +810,7 @@ def _render_deck_input(ctx: _Context) -> None:
         )
         default_name = DEFAULT_DECK_NAME
     deck_name = _clean_deck_name(st.text_input("Nombre del mazo", default_name))
+    _sync_deck_name(default_name, deck_name)
 
     search_col, empty_col = st.columns(2)
     if empty_col.button(
@@ -851,6 +852,24 @@ def _render_deck_input(ctx: _Context) -> None:
         resolved=resolved, deck_name=deck_name, context=ctx, pdfs=[], deck_text=text
     )
     _close_art_dialog()
+
+
+def _sync_deck_name(default_name: str, deck_name: str) -> None:
+    """Rename the open preview when the user edits «Nombre del mazo».
+
+    A new ``default_name`` (file uploaded or removed) is not an edit: that name
+    belongs to the next search, not to the deck already on screen.
+    """
+    previous = st.session_state.get("deck_name_input")
+    st.session_state.deck_name_input = (default_name, deck_name)
+    if previous is None or previous[0] != default_name or previous[1] == deck_name:
+        return
+    if "resolved" not in st.session_state or st.session_state.deck_name == deck_name:
+        return
+    st.session_state.deck_name = deck_name
+    if st.session_state.get("pdfs"):
+        st.session_state.pdfs = []  # they carry the old name
+        st.toast(f"Mazo renombrado a «{deck_name}»: vuelve a generar los PDFs.", icon="✏️")
 
 
 def _start_empty_deck(ctx: _Context, deck_name: str) -> None:
@@ -943,18 +962,21 @@ def _render_card(
         "de MPC ya junta las dos caras).",
     ):
         _drop_back(index)
-    elif card.front_only and item.front_path is not None and st.button(
+    elif item.back_path is None and item.front_path is not None and st.button(
         "🔁 Pasar a Front / Back",
         key=f"front-back-{index}",
         width="stretch",
-        help="Vuelve a ponerle su reverso.",
+        help="Le pone un reverso: el suyo si lo tiene o, si no, la carta que elijas.",
     ):
-        _restore_back(index, ctx, deck_name)
+        if card.front_only:
+            _restore_back(index, ctx, deck_name)
+        else:
+            _open_art_dialog(index, back=True)
 
     art_col, edit_col = st.columns(2)
     # Every card can take an own image; the picker also lists the source's arts.
     if art_col.button("🎨 Arte", key=f"art-{index}"):
-        st.session_state.art_dialog = index
+        _open_art_dialog(index)
     with edit_col.popover("✏️ Editar"):
         with st.form(f"edit-{index}"):
             name = st.text_input("Nombre", card.name)
@@ -1069,7 +1091,8 @@ def _restore_back(index: int, ctx: _Context, deck_name: str) -> None:
     """Move a front-only card back to the front/back PDFs with its back face.
 
     Reuses the back removed in this session; otherwise the card is resolved
-    again so the strategy adds its back (e.g. MTG double-faced cards).
+    again so the strategy adds its back (e.g. MTG double-faced cards). A
+    card without a back of its own opens the art dialog to choose one.
     """
     item: ResolvedCard = st.session_state.resolved[index]
     card = item.card.model_copy(update={"front_only": False})
@@ -1084,8 +1107,8 @@ def _restore_back(index: int, ctx: _Context, deck_name: str) -> None:
         with st.spinner(f"Buscando el reverso de {card.name}…"):
             updated = _get_exporter(ctx).resolve_images(deck_name, [card])[0]
     if updated.front_path is None or updated.back_path is None:
-        st.session_state.flash_warning = f"No se encontró un reverso para {card.name}; sigue con solo anverso."
-        st.rerun()
+        _open_art_dialog(index, back=True)
+        return
     _replace_card(index, updated)
     st.session_state.flash = f"{card.name} → Front / Back"
     st.rerun()
@@ -1116,6 +1139,14 @@ def _apply_edit(
     st.rerun()
 
 
+def _open_art_dialog(index: int, back: bool = False) -> None:
+    """Show the art dialog of a card (drawn at the end of this run) on one face."""
+    st.session_state.art_dialog = index
+    st.session_state.art_dialog_back = back
+    # Part of the widget keys: every opening starts from the card's own values.
+    st.session_state.art_dialog_opening = st.session_state.get("art_dialog_opening", 0) + 1
+
+
 def _close_art_dialog() -> None:
     st.session_state.pop("art_dialog", None)
 
@@ -1128,34 +1159,74 @@ def _art_dialog(index: int) -> None:
     deck_name: str = st.session_state.deck_name
     item: ResolvedCard = st.session_state.resolved[index]
     card = item.card
+    opening = st.session_state.get("art_dialog_opening", 0)
+
+    # Any card can take a back: one-sided cards become Front / Back.
+    back = st.radio(
+        "Cara",
+        ("Anverso", "Reverso"),
+        index=int(st.session_state.get("art_dialog_back", False)),
+        horizontal=True,
+        key=f"art-face-{opening}",
+        help="«Reverso» pone la imagen elegida detrás de la carta, tenga o no reverso.",
+    ) == "Reverso"
+    face_path = item.back_path if back else item.front_path
+    face_art = card.back_art if back else card.art
+    face_name = (card.back_name or card.name) if back else card.name
 
     current_col, info_col = st.columns([1, 3])
-    if item.front_path is not None:
-        current_col.image(_thumbnail_of(item.front_path), caption="Arte actual")
-    info_col.markdown(f"### {card.name}")
-    info_col.markdown(
-        f"Marcador actual: `{card.art}`"
-        if card.art
-        else "Sin marcador de arte: se usa la impresión del decklist o la predeterminada."
+    if face_path is not None:
+        current_col.image(_thumbnail_of(face_path), caption="Arte actual")
+    info_col.markdown(f"### {face_name if face_path is not None else card.name}")
+    if back and face_path is None:
+        info_col.markdown("Sin reverso: elige abajo la carta que irá detrás.")
+    elif face_art:
+        info_col.markdown(f"Marcador actual: `{face_art}`")
+    else:
+        info_col.markdown(
+            "Sin marcador de arte: se usa la impresión del decklist o la predeterminada."
+        )
+    if face_art and info_col.button("↩️ Volver al arte por defecto"):
+        _choose_art(index, item, ctx, deck_name, None, back=back)
+
+    card_game = _card_game(card, ctx)
+    name_col, game_col = st.columns([3, 2])
+    text = name_col.text_input(
+        "Carta",
+        face_name,
+        key=f"art-name-{opening}-{int(back)}",
+        help="Escribe otro nombre para poner en esta cara la imagen de otra carta.",
     )
-    if card.art and info_col.button("↩️ Volver al arte por defecto"):
-        _choose_art(index, item, ctx, deck_name, None)
-    game = _card_game(card, ctx)
+    with game_col:
+        game = _game_selectbox("Juego", card_game, key=f"art-game-{opening}-{int(back)}")
+    try:
+        name, typed_art = _parse_face(text)
+    except ValueError as exc:
+        st.error(str(exc))
+        return
+    same_card = (name, game) == (face_name, card_game)
+
     supports_art = _get_strategy(ctx, game).supports_art
     if supports_art and info_col.button(
         "🔄 Recargar artes",
         help="Vuelve a consultar las fuentes (p. ej. si MPC Autofill no respondió).",
     ):
-        st.session_state.get("art_options", {}).pop((game, card.name), None)
+        st.session_state.get("art_options", {}).pop((game, name), None)
+    # Also the way to pick cards of the games that list no arts.
+    if (face_path is None or not same_card or typed_art) and st.button(
+        f"Usar «{name}» con su arte por defecto" if not typed_art else f"Usar «{name}» [{typed_art}]",
+        key=f"use-card-{index}",
+    ):
+        _choose_source_art(index, item, ctx, deck_name, game, name, typed_art, back)
 
     options: list[ArtOption] = []
     if supports_art:
         with st.spinner("Buscando artes disponibles…"):
-            options = _art_options(ctx, card)
-    _render_custom_art(index, item, ctx, deck_name, expanded=not options)
+            options = _art_options(ctx, game, name)
+    _render_custom_art(index, item, ctx, deck_name, back, expanded=not options)
     if not options:
         if supports_art:
-            st.info("No hay artes alternativos para esta carta: usa una imagen propia.")
+            st.info("No hay artes para esta carta: revisa el nombre o usa una imagen propia.")
         return
 
     total = len(options)
@@ -1194,14 +1265,16 @@ def _art_dialog(index: int) -> None:
                     slot.caption("⏳ Cargando vista previa…")
                     pending.setdefault(option.image_url, []).append(slot)
                 st.caption(option.label)
-                selected = option.value == card.art
+                selected = same_card and face_path is not None and option.value == face_art
                 if st.button(
                     "✔️ Seleccionado" if selected else "Usar este arte",
                     key=f"use-art-{index}-{option.value}",
                     type="primary" if selected else "secondary",
                     disabled=selected,
                 ):
-                    _choose_art(index, item, ctx, deck_name, option.value)
+                    _choose_source_art(
+                        index, item, ctx, deck_name, game, name, option.value, back
+                    )
     remaining = len(options) - len(visible)
     if remaining:
         # on_click (no st.rerun): only the dialog reruns, so it stays open
@@ -1236,7 +1309,7 @@ def _filter_art_options(options: list[ArtOption], query: str) -> list[ArtOption]
 
 
 def _render_custom_art(
-    index: int, item: ResolvedCard, ctx: _Context, deck_name: str, expanded: bool
+    index: int, item: ResolvedCard, ctx: _Context, deck_name: str, back: bool, expanded: bool
 ) -> None:
     """Own image for one face: an uploaded file or a URL, for any game."""
     card = item.card
@@ -1245,15 +1318,6 @@ def _render_custom_art(
             "Sube una imagen o pega su URL. Se guarda en la carpeta de imágenes locales "
             "y la decklist la recuerda como `[file:…]`, en cualquier juego."
         )
-        # Any card can take an own back: one-sided cards become Front / Back.
-        face = st.radio(
-            "Cara",
-            ("Anverso", "Reverso"),
-            horizontal=True,
-            key=f"custom-face-{index}",
-            help="«Reverso» pone esta imagen detrás de la carta, tenga o no reverso.",
-        )
-        back = face == "Reverso"
         uploaded = st.file_uploader("Imagen", type=CUSTOM_IMAGE_TYPES, key=f"custom-file-{index}")
         url = st.text_input("…o URL de la imagen", key=f"custom-url-{index}")
         if st.button(
@@ -1274,17 +1338,31 @@ def _render_custom_art(
             _choose_art(index, item, ctx, deck_name, f"{FILE_ART_PREFIX}{file_name}", back=back)
 
 
-def _with_art(card: DeckCard, art: str | None, back: bool) -> DeckCard:
-    """``card`` with ``art`` on one face.
+def _parse_face(text: str) -> tuple[str, str | None]:
+    """``(name, art)`` of a single face typed as in a decklist.
+
+    Raises:
+        ValueError: If the text is not one valid card name.
+    """
+    cards = parse_deck_text(f"1 {text.strip()}")
+    if not text.strip() or cards[0].back_name or cards[0].front_only:
+        raise ValueError("Escribe el nombre de una sola carta (sin «/»).")
+    return cards[0].name, cards[0].art
+
+
+def _with_art(card: DeckCard, art: str | None, back: bool, name: str | None = None) -> DeckCard:
+    """``card`` with ``art`` (of the card ``name``, if given) on one face.
 
     A back art for a card without an explicit back (one-sided, front-only
     or with an automatic back) adds the back face, named like the card.
     """
     if not back:
-        return card.model_copy(update={"art": art})
+        return card.model_copy(update={"art": art, "name": name or card.name})
     update: dict = {"back_art": art, "front_only": False}
+    if name or not card.back_name:
+        update["back_name"] = name or card.name
     if not card.back_name:
-        update["back_name"], update["back_foil"] = card.name, False
+        update["back_foil"] = False
     return card.model_copy(update=update)
 
 
@@ -1295,8 +1373,9 @@ def _choose_art(
     deck_name: str,
     art: str | None,
     back: bool = False,
+    name: str | None = None,
 ) -> None:
-    card = _with_art(item.card, art, back)
+    card = _with_art(item.card, art, back, name)
     with st.spinner("Descargando el arte elegido…"):
         updated = _get_exporter(ctx).resolve_images(deck_name, [card])[0]
     if updated.front_path is None or (back and updated.back_path is None):
@@ -1305,6 +1384,36 @@ def _choose_art(
     _replace_card(index, updated)
     _close_art_dialog()
     st.rerun()
+
+
+def _choose_source_art(
+    index: int,
+    item: ResolvedCard,
+    ctx: _Context,
+    deck_name: str,
+    game: str,
+    name: str,
+    art: str | None,
+    back: bool,
+) -> None:
+    """Put the image of any card of any game on one face.
+
+    Both faces of a decklist line belong to the same game, so the image of
+    another game's card is kept as an own ``[file:...]`` image.
+    """
+    if game != _card_game(item.card, ctx):
+        with st.spinner("Descargando el arte elegido…"), tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "card.png"
+            if not _get_strategy(ctx, game).fetch_card_image(name, str(path), art=art):
+                st.error("No se pudo descargar ese arte; se mantiene el actual.")
+                return
+            try:
+                file_name = _save_custom_image(path.read_bytes(), name, ctx.local_dir)
+            except ValueError as exc:
+                st.error(str(exc))
+                return
+        art = f"{FILE_ART_PREFIX}{file_name}"
+    _choose_art(index, item, ctx, deck_name, art, back=back, name=name)
 
 
 def _render_downloads(pdf_names: list[str]) -> None:

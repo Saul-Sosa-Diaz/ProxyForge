@@ -536,7 +536,7 @@ def test_art_picker_adds_an_own_back_to_a_one_sided_card(tmp_path, monkeypatch):
     at = _resolve_local_deck(tmp_path, "1 Pikachu", images_dir=images)
 
     _button(at, "Arte").click().run()
-    at.radio(key="custom-face-0").set_value("Reverso").run()
+    _by_label(at.radio, "Cara").set_value("Reverso").run()
     at.text_input(key="custom-url-0").input("https://example.com/back.png").run()
     _button(at, "Usar esta imagen").click().run()
 
@@ -546,6 +546,69 @@ def test_art_picker_adds_an_own_back_to_a_one_sided_card(tmp_path, monkeypatch):
     assert item.card.back_art.startswith("file:Pikachu-")
     assert item.back_path.read_bytes() == CARD_BACK_PNG.read_bytes()
     assert _tab_labels(at) == ["🔁 Front / Back"]
+
+
+def _by_label(widgets, label: str):
+    """Last widget with ``label``: the dialog is drawn after the page."""
+    return [w for w in widgets if w.label == label][-1]
+
+
+def test_one_sided_card_gets_the_same_card_as_back(tmp_path):
+    at = _resolve_local_deck(tmp_path, "2 Swamp", strategy=FakeArtStrategy())
+
+    _button(at, "Pasar a Front / Back").click().run()
+    assert _by_label(at.radio, "Cara").value == "Reverso"
+    assert _by_label(at.text_input, "Carta").value == "Swamp"
+    [b for b in at.button if b.label == "Usar este arte"][1].click().run()  # "alt"
+
+    assert not at.exception
+    item = at.session_state.resolved[0]
+    assert (item.card.name, item.card.art) == ("Swamp", None)
+    assert (item.card.back_name, item.card.back_art) == ("Swamp", "alt")
+    assert item.back_path.read_bytes() == CARD_BACK_PNG.read_bytes()
+    assert _tab_labels(at) == ["🔁 Front / Back"]
+    written = tmp_path / "local" / "preview" / "preview.txt"
+    assert written.read_text(encoding="utf-8") == "2 Swamp / Swamp [alt]\n"
+
+
+def test_front_only_card_without_own_back_opens_the_picker(tmp_path):
+    at = _resolve_local_deck(tmp_path, "1 Swamp / -", strategy=FakeArtStrategy())
+
+    _button(at, "Pasar a Front / Back").click().run()
+    _by_label(at.text_input, "Carta").input("Island").run()
+    _button(at, "Usar «Island» con su arte por defecto").click().run()
+
+    assert not at.exception
+    card = at.session_state.resolved[0].card
+    assert (card.name, card.back_name, card.front_only) == ("Swamp", "Island", False)
+
+
+def test_art_picker_puts_a_card_of_another_game_on_the_front(tmp_path):
+    images = _own_images_dir(tmp_path)
+    at = _resolve_local_deck(
+        tmp_path, "1 Pikachu / Charizard", images_dir=images, lorcana=FakeArtStrategy()
+    )
+
+    _button(at, "Arte").click().run()
+    _by_label(at.text_input, "Carta").input("Hades").run()
+    _by_label(at.selectbox, "Juego").set_value("lorcana").run()
+    [b for b in at.button if b.label == "Usar este arte"][1].click().run()
+
+    assert not at.exception
+    item = at.session_state.resolved[0]
+    assert item.card.name == "Hades" and item.card.art.startswith("file:Hades-")
+    assert item.card.back_name == "Charizard" and item.back_path is not None
+    assert item.front_path.read_bytes() == CARD_BACK_PNG.read_bytes()
+
+
+def test_art_picker_rejects_two_faces_in_the_name(tmp_path):
+    at = _resolve_local_deck(tmp_path, "1 Swamp", strategy=FakeArtStrategy())
+
+    _button(at, "Arte").click().run()
+    _by_label(at.text_input, "Carta").input("Swamp / Island").run()
+
+    assert not at.exception
+    assert any("una sola carta" in e.value for e in at.error)
 
 
 def test_rotate_turns_the_front_into_an_own_image(tmp_path):
@@ -722,3 +785,29 @@ def test_start_without_decklist_and_add_cards(tmp_path):
     assert (added.card.name, added.card.quantity) == ("Pikachu", 2) and added.front_path
     written = tmp_path / "local" / "a mano" / "a mano.txt"
     assert written.read_text(encoding="utf-8") == "2 Pikachu\n"
+
+
+def test_renaming_the_deck_after_the_search_renames_the_downloads(tmp_path):
+    at = _resolve_local_deck(tmp_path, "1 Pikachu")
+    _button(at, "Generar PDFs").click().run()
+    assert "preview.pdf" in [p.name for p in at.session_state.pdfs]
+
+    at.text_input[0].input("renombrado").run()
+    assert not at.exception
+    assert any("renombrado" in s.value for s in at.subheader)
+    assert at.session_state.pdfs == []
+
+    _button(at, "Generar PDFs").click().run()
+    assert not at.exception
+    assert [p.name for p in at.session_state.pdfs] == ["renombrado.pdf", "renombrado.txt"]
+    assert all(p.is_file() for p in at.session_state.pdfs)
+
+
+def test_renaming_a_deck_started_without_decklist(tmp_path):
+    at = AppTest.from_file(APP, default_timeout=TIMEOUT).run()
+    at.sidebar.text_input[-1].set_value(str(tmp_path)).run()
+    _button(at, "Empezar sin decklist").click().run()
+    assert at.session_state.deck_name == "mazo"
+
+    at.text_input[0].input("a mano").run()
+    assert at.session_state.deck_name == "a mano"

@@ -85,8 +85,9 @@ Lines without `/` stay single-sided — except MTG double-faced cards
 A `-` back (`1 Delver of Secrets [mpc:...] / -`) prints the front only and
 skips that automatic back — useful for MPC images that already show both
 faces on one side. In the web UI, **📄 Solo anverso** (front/back tabs) and
-**🔁 Pasar a Front / Back** (on those cards in the single-sided tabs) move a
-card between both and update the decklist.
+**🔁 Pasar a Front / Back** (single-sided tabs) move a card between both and
+update the decklist. A card without a back of its own opens the art picker to
+choose one, e.g. a Swamp behind another Swamp.
 
 > 💡 `|` still works as a legacy alias for `/`. A double slash (`//`,
 > e.g. MTG split cards like `Fire // Ice`) is never a separator.
@@ -224,7 +225,10 @@ before printing:
    request hundreds of MPC thumbnails at once, and caches them in memory
    and in `data/thumbnails` (`PROXYFORGE_CACHE_DIR`), so reopening a card
    is instant even after a restart. Only
-   the chosen art is downloaded. The picker also has **📤 Usar una imagen
+   the chosen art is downloaded. **Cara** selects the face to change (a back
+   can be given to any card), and **Carta** / **Juego** search the arts of any
+   other card or game for it (an image from another game is saved as
+   `[file:…]`). The picker also has **📤 Usar una imagen
    propia**, available for every game: upload an image or paste a URL for
    the front or the back. The image is saved, unchanged, in the local images
    folder and written to the decklist as `[file:…]`. **✏️ Editar** changes
